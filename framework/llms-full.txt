@@ -1,0 +1,3685 @@
+# AI Agent Access
+
+Source: /honovel-framework/agents.html
+
+Coding agents can consume Honovel's documentation directly while helping you build a Honovel application. Paths below are relative to the documentation base URL. For the GitHub Pages project site, that base is `https://honovel.github.io/honovel-framework/`, so the index is `https://honovel.github.io/honovel-framework/llms.txt`.
+
+## Documentation index
+
+Use:
+
+```text
+llms.txt
+```
+
+It provides a compact index of available topics and their machine-readable versions. This is the recommended starting point for most agents.
+
+## Complete documentation
+
+Use:
+
+```text
+llms-full.txt
+```
+
+when an agent should load the entire Honovel documentation corpus in one request.
+
+## Individual topics
+
+Each topic is available under `raw/`:
+
+```text
+raw/controllers.md
+raw/dependency-injection.md
+raw/database.md
+raw/events-queues.md
+raw/openapi.md
+```
+
+An agent working on persistence can load the database page, while one working on authorization can load the authentication and custom-decorator pages.
+
+## Suggested project instruction
+
+```text
+When working on Honovel-specific code, consult the framework documentation at llms.txt and load the relevant raw documentation pages before implementing framework APIs.
+```
+
+This helps prevent agents from assuming APIs from other frameworks or plain Hono that do not exist in Honovel.
+
+---
+
+# Authentication
+
+Source: /honovel-framework/authentication.html
+
+Honovel integrates Hono's authentication middleware through compile-time decorators. It deliberately does not define your application's user model, sessions, roles or permissions.
+
+## Available decorators
+
+Honovel provides `@BasicAuth()`, `@BearerAuth()` and `@JwtAuth()`. Each decorator accepts the corresponding Hono middleware options and can be placed on a controller or an individual endpoint.
+
+Deployment-specific option values can be represented with `Binding()` references. Honovel resolves those references from the runtime environment exposed through Hono `context.env`.
+
+This keeps environment-specific authentication configuration outside your application logic.
+
+## Controller-level authentication
+
+Authentication middleware can protect all routes on a controller. This is useful for API sections where every endpoint requires the same authentication mechanism.
+
+Use `Binding()` when an option should come from the runtime environment instead of being embedded in application source. For example, a JWT option such as the algorithm can be resolved from `context.env`:
+
+```ts
+import {
+  BaseUrl,
+  Binding,
+  Controller,
+  Get,
+  JwtAuth,
+  JwtPayload,
+  type JwtPayload as JwtPayloadType,
+} from 'honovel'
+
+@JwtAuth({
+  secret: Binding('JWT_SECRET'),
+  alg: 'HS256',
+})
+@BaseUrl('/api')
+export class ApiController extends Controller {
+  @Get('/me')
+  me(@JwtPayload() payload: JwtPayloadType) {
+    return {
+      subject: payload.sub,
+    }
+  }
+}
+```
+
+`Binding('JWT_SECRET')` tells Honovel not to treat the value as a literal. At runtime it reads `context.env.JWT_SECRET` and passes that value to Hono's JWT middleware. The same mechanism can be used for other string-valued JWT options that should be supplied by the runtime environment, including signing configuration.
+
+The referenced name must exist as a Cloudflare Worker binding.
+
+`Binding()` also works recursively inside supported nested option objects and arrays, and can be used with `@BasicAuth()`, `@BearerAuth()` and `@JwtAuth()`.
+
+The options object itself must remain statically analyzable because Honovel emits the middleware at compile time. `Binding()` is the mechanism for individual values that are only known when the application runs.
+
+## Route-level authentication
+
+You can protect only selected endpoints:
+
+```ts
+@BaseUrl('/reports')
+export class ReportController extends Controller {
+  @Get('/public')
+  publicReport() {
+    return this.reports.publicSummary()
+  }
+
+  @Get('/private')
+  @BearerAuth({ token: Binding('API_TOKEN') })
+  privateReport() {
+    return this.reports.privateSummary()
+  }
+}
+```
+
+Authentication decorators and `@Middleware()` share the same ordered middleware chain.
+
+## JWT payload
+
+After JWT middleware verifies a request, inject the verified Hono payload with `@JwtPayload()`:
+
+```ts
+@Get('/me')
+me(@JwtPayload() payload: JwtPayload) {
+  return {
+    userId: payload.sub,
+  }
+}
+```
+
+`JwtPayload` can also be used as a dependency of your own custom decorators.
+
+## Resolve the current user
+
+Most applications map the authenticated payload to a domain user. A request-scoped service is a convenient place for that lookup:
+
+```ts
+export class AuthService {
+  private userPromise?: Promise<User>
+
+  constructor(
+    private readonly context: Context,
+    private readonly users: UserRepository,
+  ) {}
+
+  user(): Promise<User> {
+    return this.userPromise ??= this.users.findOrFail(
+      Number(this.context.get('jwtPayload').sub),
+    )
+  }
+}
+```
+
+Because Honovel services are scoped by default, the resolved user is memoized only during the current request.
+
+## Current-user decorator
+
+Wrap that service in a custom decorator:
+
+```ts
+export const CurrentUser = createDecorator(
+  [AuthService],
+  (_context, auth) => auth.user(),
+)
+```
+
+Then inject the domain user directly:
+
+```ts
+@Get('/me')
+me(@CurrentUser() user: User) {
+  return user
+}
+```
+
+## Authorization
+
+Authentication establishes identity. Authorization remains application-specific.
+
+A permission decorator can build on the current-user decorator:
+
+```ts
+export const Can = createDecorator(
+  [CurrentUser],
+  async (_context, user, permission: string) => {
+    if (!user.permissions.includes(permission)) {
+      throw new ForbiddenException()
+    }
+  },
+)
+```
+
+Protect one endpoint:
+
+```ts
+@Put('/:id')
+@Can('users.update')
+update(id: number, request: UpdateUserRequest) {
+  return this.users.update(id, request.validated())
+}
+```
+
+or an entire controller:
+
+```ts
+@Can('admin.access')
+@BaseUrl('/admin')
+export class AdminController extends Controller {}
+```
+
+## Runtime bindings
+
+Cloudflare applications define environment-specific values through Wrangler and expose them in `AppEnv`. After changing Cloudflare bindings, regenerate their types:
+
+```bash
+npm run cf-typegen
+```
+
+
+## OpenAPI integration
+
+Basic, Bearer and JWT decorators automatically contribute matching OpenAPI security schemes. Protected routes receive security requirements, so Swagger UI can expose its built-in authorization controls without separate documentation decorators.
+
+---
+
+# Cache
+
+Source: /honovel-framework/cache.html
+
+Honovel exposes a runtime-neutral `Cache` abstraction. Application code depends only on the `Cache` contract; new Nuxt and API-only projects both bind the Cloudflare Durable Object implementation by default.
+
+Entries are addressed by a `group` and a `key`. TTL values are always expressed in milliseconds.
+
+## Why cache groups exist
+
+The group is more than a cosmetic prefix. It gives related entries an explicit namespace and allows a backend to map that namespace to its own storage primitive.
+
+For example:
+
+```ts
+await cache.put('users', '42', user, 60_000)
+await cache.put('permissions', '42', permissions, 60_000)
+```
+
+Both entries can use the same key without colliding because they live in different groups.
+
+Groups are also useful when an entire category should be invalidated at once:
+
+```ts
+await cache.delete('users')
+```
+
+This removes the whole `users` group.
+
+The distinction is especially important on Cloudflare. The default Durable Object cache maps **one cache group to one Durable Object**. All keys inside that group are stored and coordinated by the same Durable Object instance. Atomic operations such as `add()`, `increment()` and `compareAndDelete()` therefore execute within that group's Durable Object.
+
+Choose groups around data that belongs together. Examples are `users`, `permissions`, `rate-limit`, `appointments` or `account:42`.
+
+## Default group
+
+Use an empty string when you do not need an explicit namespace:
+
+```ts
+await cache.put('', 'maintenance-mode', true)
+```
+
+Honovel normalizes `''` to the internal `default` group.
+
+## Inject Cache
+
+```ts
+import { Cache } from 'honovel'
+
+export class UserService {
+  constructor(private readonly cache: Cache) {}
+}
+```
+
+Your service does not need to know whether the application uses an in-memory cache, Durable Objects, Redis or another implementation.
+
+## Store a value
+
+```ts
+await this.cache.put(
+  'users',
+  '42',
+  { id: 42, name: 'Taylor' },
+  60_000,
+)
+```
+
+Omit the TTL for a non-expiring entry:
+
+```ts
+await this.cache.put('settings', 'application', settings)
+```
+
+## Read a value
+
+```ts
+const user = await this.cache.get<User>('users', '42')
+```
+
+Missing or expired entries return `null`.
+
+Use a default value when useful:
+
+```ts
+const count = await this.cache.get('stats', 'visits', 0)
+```
+
+## Remember a value
+
+`remember()` returns an existing cached value or computes and stores a new one:
+
+```ts
+const user = await this.cache.remember(
+  'users',
+  `user:${id}`,
+  60_000,
+  () => this.users.findOrFail(id),
+)
+```
+
+`remember()` intentionally does not provide stampede protection. Several concurrent cache misses may execute the callback more than once. Use a lock as well when the calculation must only happen once.
+
+## Delete entries
+
+Delete one entry:
+
+```ts
+await this.cache.delete('users', '42')
+```
+
+Clear a whole group by omitting the key:
+
+```ts
+await this.cache.delete('users')
+```
+
+## Add only when absent
+
+`add()` writes atomically only when the key does not already exist:
+
+```ts
+const created = await this.cache.add(
+  'jobs',
+  'daily-import',
+  'running',
+  5 * 60_000,
+)
+
+if (!created) {
+  return
+}
+```
+
+The concrete cache implementation must provide atomic semantics for this operation. Honovel's lock implementation relies on this guarantee.
+
+## Atomic counters
+
+`increment()` is useful for counters, quotas and rate limiting:
+
+```ts
+const attempts = await this.cache.increment(
+  'rate-limit',
+  `api:${ip}`,
+  1,
+  60_000,
+)
+
+if (attempts > 60) {
+  throw new TooManyRequestsException()
+}
+```
+
+Missing counters start at `0`. The TTL is applied when the counter is created. Later increments keep the original expiry instead of extending the window.
+
+## Compare and delete
+
+`compareAndDelete()` removes an entry only if its primitive value still equals the expected value:
+
+```ts
+await this.cache.put('processing', 'invoice:42', 'worker-a', 30_000)
+await this.cache.compareAndDelete('processing', 'invoice:42', 'worker-a')
+```
+
+This is primarily useful for ownership-safe coordination. A process should not delete a lease that has already expired and been acquired by somebody else.
+
+## Cloudflare default implementation
+
+The Cloudflare template binds `DurableObjectCache` to the `Cache` contract:
+
+```ts
+import { Context } from 'hono'
+import { Cache, Scope } from 'honovel'
+import { BaseDurableObjectCache } from 'honovel/cloudflare'
+import type { AppEnv } from '../env'
+
+@Scope({ provides: Cache })
+export class DurableObjectCache extends BaseDurableObjectCache {
+  constructor(context: Context<AppEnv>) {
+    super(context.env.HONOVEL_CACHE)
+  }
+}
+```
+
+The generated `wrangler.jsonc` contains the corresponding `HONOVEL_CACHE` Durable Object binding. One cache group maps to one named Durable Object, and keys in that group are stored in the Durable Object's persistent storage.
+
+This also gives the default Cloudflare cache a natural place to coordinate atomic cache operations. You do not need a separate Durable Object specifically for locks.
+
+## Replacing the cache implementation
+
+Cache backends are selected through normal Honovel dependency injection. To replace the default, create a class extending `Cache` and bind it using `@Scope({ provides: Cache })`.
+
+A Redis-backed application could look conceptually like this:
+
+```ts
+import {
+  Cache,
+  Scope,
+  type CacheComparable,
+  type CacheLookup,
+} from 'honovel'
+
+@Scope({ provides: Cache })
+export class RedisCache extends Cache {
+  constructor(private readonly redis: RedisService) {
+    super()
+  }
+
+  protected async read<T>(group: string, key: string): Promise<CacheLookup<T>> {
+    return this.redis.read<T>(group, key)
+  }
+
+  protected async write<T>(group: string, key: string, value: T, ttlMs?: number) {
+    await this.redis.write(group, key, value, ttlMs)
+  }
+
+  protected async writeIfAbsent<T>(group: string, key: string, value: T, ttlMs?: number) {
+    return this.redis.add(group, key, value, ttlMs)
+  }
+
+  protected async incrementEntry(group: string, key: string, amount: number, ttlMs?: number) {
+    return this.redis.increment(group, key, amount, ttlMs)
+  }
+
+  protected async deleteEntryIfValueMatches(
+    group: string,
+    key: string,
+    expectedValue: CacheComparable,
+  ) {
+    return this.redis.compareAndDelete(group, key, expectedValue)
+  }
+
+  protected async deleteEntry(group: string, key: string) {
+    await this.redis.delete(group, key)
+  }
+
+  protected async deleteGroup(group: string) {
+    await this.redis.deleteGroup(group)
+  }
+}
+```
+
+The backend-specific details belong to the application. Honovel only requires that the cache contract's atomic methods really are atomic.
+
+Once this class becomes the selected `Cache` provider, existing services do not need to change. The default `CacheLock` also starts using this new cache automatically.
+
+---
+
+# CLI
+
+Source: /honovel-framework/cli.html
+
+Honovel includes a CLI for common application-development tasks.
+
+```bash
+npm run honovel -- <command>
+npm run honovel -- list
+```
+
+## Create a project
+
+The public npm distribution requires no installation login. See [package registry setup](/honovel-framework/getting-started.html#package-registry) for package names and entry points.
+
+```bash
+npm create honovel@latest my-app
+npm create honovel@latest my-api -- --api-only
+npm create honovel@latest my-web-app -- --frontend=nuxt
+```
+
+The backend always runs on Cloudflare Workers. `--frontend=none` is equivalent to `--api-only`. Without a flag the initializer asks whether to include Nuxt; non-interactive runs default to Nuxt. The old `--template` runtime option is no longer supported.
+
+The equivalent explicit initializer is `npx create-honovel@latest my-app`. See [Getting Started](/honovel-framework/getting-started.html) for installation requirements. Run the application commands below inside the generated project directory.
+
+## Create a feature
+
+```bash
+npm run honovel -- make:feature appointments
+```
+
+## Create application classes
+
+```bash
+npm run honovel -- make:controller users/User
+npm run honovel -- make:request users/CreateUser
+npm run honovel -- make:response users/User
+npm run honovel -- make:service users/User
+npm run honovel -- make:repository users/User
+npm run honovel -- make:action users/CreateUser
+npm run honovel -- make:middleware Authentication
+```
+
+Generated services and repositories participate in DI automatically.
+
+## Generate a CRUD resource
+
+For an existing Drizzle table:
+
+```bash
+npm run honovel -- make:resource \
+  appointments/Appointment \
+  --table=appointments \
+  --database=main
+```
+
+This creates the application CRUD layer around the existing table. It does not create or alter the database schema.
+
+A useful workflow is:
+
+```text
+1. Add or update Drizzle schema
+2. Generate and review migration
+3. Run migration
+4. Generate application resource
+5. Customize generated application logic
+```
+
+## Database commands
+
+```bash
+npm run honovel -- db:generate add-users
+npm run honovel -- db:generate add-users --db=main
+npm run honovel -- make:migration backfill-user-slugs --db=main
+npm run honovel -- db:migrate --db=main
+npm run honovel -- db:migrate --db=main,analytics
+npm run honovel -- db:migrate --all
+```
+
+## Compiler commands
+
+```bash
+npm run honovel -- compile
+npm run honovel -- build
+npm run honovel -- typecheck
+```
+
+For the common cases, the generated root scripts `npm run build` and `npm run typecheck` are shorter.
+
+## Starter tooling
+
+Shared helpers ship in `honovel` and run from your application directory. The generated `package.json` invokes them through the `honovel` binary; there is no generated `scripts/` directory to maintain. Keep using the usual `npm run dev`, `npm run build` and `npm run deploy` entrypoints for the complete starter workflow.
+
+| CLI command | Purpose |
+| --- | --- |
+| `frontend:build` | Run Nuxt generation and copy its public output to `dist/frontend`. |
+| `cloudflare:compile` | Bootstrap missing binding types, then compile the backend; accepts compiler options. |
+| `cloudflare:build` | Wrangler custom-build hook; compile unless type generation or a precompiled deployment is in progress. |
+| `cloudflare:typegen` | Generate `CloudflareBindings` without recursively compiling through Wrangler's custom build. |
+| `cloudflare:dev` | Start Nuxt and Wrangler together in a Nuxt project; accepts `--debug`. |
+| `cloudflare:dev-backend` | Generate types and start only Wrangler; accepts `--debug`. |
+| `cloudflare:predeploy` | Reject placeholder D1 database IDs before deploying. |
+| `cloudflare:deploy` | Compile the backend in production mode and invoke Wrangler deploy; accepts Wrangler options such as `--dry-run`. |
+
+For example:
+
+```bash
+npm run honovel -- frontend:build
+npm run honovel -- cloudflare:compile --mode production
+npm run honovel -- cloudflare:deploy --dry-run --outdir dist/worker
+```
+
+The last command builds the backend only; `npm run build` runs the starter checks and also generates the frontend when Nuxt was selected. `honovel build` is a backend compiler command, whereas `honovel cloudflare:build` is the Wrangler hook. Cloudflare commands resolve Wrangler from the application's dependencies. Configuration stays in `wrangler.jsonc`, `frontend/nuxt.config.ts` and the application sources.
+
+In both Cloudflare project modes, `npm run db:migrate` and `db:migrate:remote` invoke Wrangler for local and remote D1 respectively. See [Database](/honovel-framework/database.html#run-migrations).
+
+API-only projects use `cloudflare:dev-backend` for `npm run dev` and `npm run dev:debug`; they have no frontend scripts. Their typecheck/build/deploy commands only process the backend.
+
+---
+
+# Development & Compiler
+
+Source: /honovel-framework/compiler.html
+
+Honovel compiles framework conventions into static Hono application wiring. As an application developer, you normally use the scripts created by `create-honovel`.
+
+## Development
+
+```bash
+npm run dev
+```
+
+Nuxt projects start Nuxt and Wrangler together. API-only projects start only Wrangler at `http://localhost:8788`. Both compile the Cloudflare backend as source changes.
+
+## Type checking
+
+```bash
+npm run typecheck
+```
+
+This runs TypeScript plus Honovel-specific diagnostics.
+
+Examples of errors caught before deployment include route-parameter mismatches, unresolved injected classes, ambiguous abstract bindings, duplicate defaults and circular dependencies.
+
+Invalid:
+
+```ts
+@Get('/:id')
+show(userId: number) {
+  return { userId }
+}
+```
+
+Valid by matching the placeholder:
+
+```ts
+@Get('/:id')
+show(id: number) {
+  return { id }
+}
+```
+
+or explicitly binding it:
+
+```ts
+@Get('/:id')
+show(@Param('id') userId: number) {
+  return { userId }
+}
+```
+
+## Production build
+
+```bash
+npm run build
+```
+
+## Direct compiler usage
+
+```bash
+npm run compile
+npm run compile -- --mode production
+```
+
+## Generated output
+
+Generated artifacts live under `.honovel/`, including the compiled app and OpenAPI document. Do not edit them manually.
+
+## Application-owned entrypoint
+
+Your root `index.ts` remains yours:
+
+```ts
+const app = createHonoApp<AppEnv>()
+
+app.use('*', async (context, next) => {
+  context.header('X-App', 'My Honovel App')
+  await next()
+})
+
+export default app
+```
+
+Honovel preserves normal Hono setup and inserts generated registration during compilation.
+
+## Named exports
+
+Framework-discovered application classes should use named exports:
+
+```ts
+export class UserController extends Controller {}
+export class UserService {}
+```
+
+Honovel does not require `emitDecoratorMetadata`.
+
+## Backend and frontend checks
+
+In generated projects, `npm run typecheck:backend` generates binding types and runs backend TypeScript/Honovel diagnostics. Nuxt projects additionally provide `npm run typecheck:frontend` and run it as part of `npm run typecheck`. API-only projects have no frontend checks or dependencies. `honovel typecheck` checks the backend without emitting application files.
+
+## Editor diagnostics
+
+The Core package includes the TypeScript language-service plugin at `honovel/typescript-plugin`, configured by the starter's `tsconfig.json`. Use the project's installed TypeScript version in your editor and restart its TypeScript service after installing/updating dependencies. Editor diagnostics complement the compiler; CI should still run the build/typecheck commands.
+
+## Framework repository versus applications
+
+In a generated application, compilation writes `.honovel/` in that project. The framework repository instead runs its Todo fixture from `test/fixtures/application/` in a temporary workspace for `npm test` and the root compile/build/typecheck commands. Its `core/` and `packages/` directories contain the publishable implementation; tests are not application or runtime exports.
+
+---
+
+# Controllers & Routing
+
+Source: /honovel-framework/controllers.html
+
+Controllers group related HTTP endpoints. New applications normally extend the application-level `Controller` generated under `src/runtime/Controller.ts` and declare their feature-specific prefix with `@BaseUrl()`.
+
+## Application controller
+
+Honovel Core provides `BaseController`, which contains the shared controller helpers and request context support. The generated starter then owns a small application-specific controller:
+
+```ts
+import { BaseController, BaseUrl } from 'honovel'
+
+@BaseUrl('/api')
+export abstract class Controller extends BaseController {}
+```
+
+This class lives in `src/runtime/Controller.ts`. Generated feature controllers import it through `#src/runtime/Controller`.
+
+`@BaseUrl()` values are composed across controller inheritance. If the application controller declares `/api` and a feature controller declares `/users`, the resulting route prefix is `/api/users`. You can therefore change or remove the global API prefix in one application-owned file without changing every controller.
+
+Core still exports `Controller` for compatibility with existing applications. New starter projects use the application-level controller so routing conventions remain application-owned.
+
+## Basic controller
+
+```ts
+import { BaseUrl, Get } from 'honovel'
+import { Controller } from '#src/runtime/Controller'
+
+@BaseUrl('/users')
+export class UserController extends Controller {
+  @Get('/')
+  index() {
+    return [{ id: 1, name: 'Taylor' }]
+  }
+}
+```
+
+With the generated application controller, this route is available at `/api/users`.
+
+## HTTP methods
+
+```ts
+@Get('/')
+@Post('/')
+@Put('/:id')
+@Patch('/:id')
+@Delete('/:id')
+```
+
+A CRUD controller can combine them:
+
+```ts
+@BaseUrl('/users')
+export class UserController extends Controller {
+  @Get('/') index() {}
+  @Get('/:id') show(id: number) {}
+  @Post('/') store(request: CreateUserRequest) {}
+  @Put('/:id') update(id: number, request: UpdateUserRequest) {}
+  @Delete('/:id') destroy(id: number) {}
+}
+```
+
+## Path parameters
+
+```ts
+@Get('/:id')
+show(id: number) {
+  return { id }
+}
+```
+
+The parameter name must match the route placeholder. To use another variable name:
+
+```ts
+@Get('/:id')
+show(@Param('id') userId: number) {
+  return { id: userId }
+}
+```
+
+## Query parameters
+
+```ts
+@Get('/')
+index(
+  @Query('page') page?: number,
+  @Query('search') search?: string,
+) {
+  return { page, search }
+}
+```
+
+`@Query()` without an explicit name can use the parameter name.
+
+## Request access
+
+```ts
+@Get('/request-info')
+requestInfo(request: HonoRequest) {
+  return {
+    userAgent: request.header('User-Agent'),
+    url: request.url,
+  }
+}
+```
+
+## Returning responses
+
+Plain values are serialized normally:
+
+```ts
+@Get('/:id')
+show(id: number) {
+  return { id, name: 'Taylor' }
+}
+```
+
+Set an explicit status code with controller helpers:
+
+```ts
+@Post('/')
+store(request: CreateUserRequest) {
+  const user = createUser(request.validated())
+  return this.json(user, 201)
+}
+```
+
+## Dependency injection
+
+```ts
+constructor(private readonly users: UserRepository) {
+  super()
+}
+```
+
+## Inherited prefixes
+
+Controller prefixes are inherited and composed rather than replaced:
+
+```ts
+@BaseUrl('/api')
+export abstract class ApiController extends BaseController {}
+
+@BaseUrl('/admin')
+export abstract class AdminController extends ApiController {}
+
+@BaseUrl('/users')
+export class UserController extends AdminController {
+  @Get('/')
+  index() {}
+}
+```
+
+The resulting route is `/api/admin/users`. This composition happens at compile time and is reflected in generated OpenAPI paths and the TypeScript language-service diagnostics.
+
+## Multiple prefixes
+
+```ts
+@BaseUrl(['/v1/users', '/v2/users'])
+export class UserController extends Controller {}
+```
+
+Honovel emits separate routes and OpenAPI paths for each prefix. When the controller extends the generated application `Controller`, its inherited `/api` prefix is applied to each path as well, producing `/api/v1/users` and `/api/v2/users` with the default starter configuration.
+
+## Empty and native responses
+
+`return this.noContent()` sends `204 No Content`. A handler returning `undefined` also produces a `204` response. Returned `Response` objects pass through unchanged, including WebSocket upgrades from [Durable Objects](/honovel-framework/durable-objects.html); other values are serialized as JSON. You can use the protected `this.context` inside a handler for Hono-specific response helpers.
+
+Primitive route/query bindings support strings, numbers and booleans. Boolean input accepts `true`/`1` and `false`/`0`. Numbers must be finite and use JSON number syntax; empty values, whitespace, hexadecimal notation and infinity are rejected. Repeated query keys for scalar parameters are also rejected. Missing required values and invalid conversions return `422`; optional parameters and default values allow omitted input. Use a FormRequest when input needs richer validation.
+
+---
+
+# Cron Jobs
+
+Source: /honovel-framework/cron.html
+
+Cron jobs run recurring application work using `CronJob` and compile-time `@Cron()` metadata. Honovel turns the decorator into a normal five-field cron expression in this order:
+
+```text
+minute hour day month weekday
+```
+
+Fields that you omit become `*`.
+
+## Create a cron job
+
+```ts
+import { Cron, CronJob, Logger } from 'honovel'
+
+@Cron({
+  minute: 30,
+  hour: 8,
+  weekday: 'MON-FRI',
+})
+export class SendMorningReminders extends CronJob {
+  constructor(private readonly logger: Logger) {
+    super()
+  }
+
+  async handle() {
+    this.logger.info('Sending reminders', 'reminders.send.started')
+  }
+}
+```
+
+This compiles to a schedule equivalent to:
+
+```text
+30 8 * * MON-FRI
+```
+
+## Supported fields
+
+`@Cron()` supports exactly these fields:
+
+| Field | Numeric range | Meaning |
+| --- | ---: | --- |
+| `minute` | `0-59` | Minute of the hour |
+| `hour` | `0-23` | Hour of the day |
+| `day` | `1-31` | Day of the month |
+| `month` | `1-12` | Month |
+| `weekday` | `0-7` | Day of the week |
+
+Each field accepts:
+
+- a number;
+- a cron-field string;
+- an array of numbers and/or cron-field strings.
+
+Numeric values are range-checked by Honovel during compilation. String expressions are passed through as cron-field expressions and must be supported by the selected runtime.
+
+## Every minute
+
+An empty options object means every field is `*`:
+
+```ts
+@Cron({})
+export class RunEveryMinute extends CronJob {}
+```
+
+Equivalent expression:
+
+```text
+* * * * *
+```
+
+## Every N minutes
+
+Use a step expression:
+
+```ts
+@Cron({ minute: '*/5' })
+export class RunEveryFiveMinutes extends CronJob {}
+```
+
+## Every hour
+
+Run at the beginning of every hour:
+
+```ts
+@Cron({ minute: 0 })
+export class RunHourly extends CronJob {}
+```
+
+Equivalent expression:
+
+```text
+0 * * * *
+```
+
+## Daily at a specific time
+
+```ts
+@Cron({
+  hour: 2,
+  minute: 30,
+})
+export class RunDailyAtTwoThirty extends CronJob {}
+```
+
+## Several times per day
+
+Arrays compile to comma-separated values:
+
+```ts
+@Cron({
+  minute: 0,
+  hour: [8, 12, 18],
+})
+export class SyncThreeTimesDaily extends CronJob {}
+```
+
+Equivalent expression:
+
+```text
+0 8,12,18 * * *
+```
+
+## Weekdays
+
+Use a cron range:
+
+```ts
+@Cron({
+  hour: 8,
+  minute: 30,
+  weekday: 'MON-FRI',
+})
+export class WeekdayMorningJob extends CronJob {}
+```
+
+You can also use numeric weekday values or arrays:
+
+```ts
+@Cron({
+  hour: 10,
+  minute: 0,
+  weekday: [1, 3, 5],
+})
+export class MondayWednesdayFridayJob extends CronJob {}
+```
+
+## Specific days of the month
+
+```ts
+@Cron({
+  day: 1,
+  hour: 0,
+  minute: 15,
+})
+export class FirstDayOfMonth extends CronJob {}
+```
+
+Run on several days:
+
+```ts
+@Cron({
+  day: [1, 15],
+  hour: 6,
+  minute: 0,
+})
+export class TwiceMonthly extends CronJob {}
+```
+
+## Specific months
+
+```ts
+@Cron({
+  month: [1, 4, 7, 10],
+  day: 1,
+  hour: 4,
+  minute: 0,
+})
+export class QuarterlyJob extends CronJob {}
+```
+
+## Ranges, lists and steps
+
+String values allow normal cron-field expressions such as:
+
+```ts
+@Cron({ minute: '*/10' })
+```
+
+```ts
+@Cron({ hour: '8-17', minute: 0 })
+```
+
+```ts
+@Cron({ minute: '0,15,30,45' })
+```
+
+Arrays are often easier to read when all values are static:
+
+```ts
+@Cron({ minute: [0, 15, 30, 45] })
+```
+
+Cron strings may not contain whitespace because each decorator property represents exactly one cron field.
+
+## Combining fields
+
+Fields are combined directly. For example:
+
+```ts
+@Cron({
+  minute: '*/15',
+  hour: '8-17',
+  weekday: 'MON-FRI',
+})
+export class BusinessHoursSync extends CronJob {}
+```
+
+This runs every 15 minutes during the selected weekday hours.
+
+## Inject dependencies
+
+Cron jobs participate in Honovel dependency injection:
+
+```ts
+@Cron({ hour: 2, minute: 0 })
+export class CleanupExpiredBookings extends CronJob {
+  constructor(private readonly bookings: BookingRepository) {
+    super()
+  }
+
+  async handle() {
+    await this.bookings.deleteExpired()
+  }
+}
+```
+
+A fresh execution scope is created when the job runs.
+
+Inject `Logger` for structured logs with the job's class name as `service`. Cron executions have no automatic HTTP request ID. See [Logging in cron jobs](/honovel-framework/logging.html#logging-in-cron-jobs) for a complete example and [Event names and messages](/honovel-framework/logging.html#event-names-and-messages) for the difference between `event` and `message`.
+
+## Dispatch queued work
+
+Cron jobs are often best used as lightweight triggers that enqueue the actual work:
+
+```ts
+@Cron({ minute: '*/5' })
+export class DispatchDueReminders extends CronJob {
+  constructor(private readonly dispatcher: Dispatcher) {
+    super()
+  }
+
+  async handle() {
+    await this.dispatcher.dispatch(new SendDueReminders())
+  }
+}
+```
+
+This keeps recurring scheduling separate from potentially long-running background processing.
+
+## Cloudflare Workers
+
+Cloudflare Cron Triggers execute in UTC with minute-level precision. Honovel discovers all `@Cron()` schedules during compilation and writes the resulting expressions into the generated deployment configuration used by Wrangler.
+
+The application's source `wrangler.jsonc` remains application-owned; Honovel generates the effective cron trigger list for deployment.
+
+If your product requirement uses a local timezone, account for daylight-saving changes. A schedule such as `hour: 8` means 08:00 UTC on Cloudflare, not automatically 08:00 in the application's local timezone.
+
+## Cron vs one-off scheduling
+
+Cron is intended for recurring triggers. It does not persist arbitrary future jobs, recover missed one-off executions or act as a durable scheduler.
+
+For a one-off future action, store its due time in application data and let a recurring cron job find due records and dispatch queued work.
+
+---
+
+# Custom Decorators
+
+Source: /honovel-framework/custom-decorators.html
+
+Custom decorators package reusable request-level behavior into expressive application APIs.
+
+## Parameter decorator
+
+```ts
+export const Header = createDecorator(
+  (context, name: string) => context.req.header(name),
+)
+```
+
+```ts
+@Get('/')
+index(@Header('X-Request-ID') requestId?: string) {
+  return { requestId }
+}
+```
+
+## Client IP
+
+`honovel/cloudflare` exports a `ClientIp` decorator backed by Cloudflare's trusted `CF-Connecting-IP` header:
+
+```ts
+import { ClientIp } from 'honovel/cloudflare'
+
+@Get('/')
+index(@ClientIp() ip: string) {
+  return { ip }
+}
+```
+
+`X-Forwarded-For` is opt-in because clients can spoof it unless a trusted proxy overwrites the header. See [Logging & Request Context](/honovel-framework/logging.html#cloudflare-client-ip).
+
+## Inject dependencies
+
+```ts
+export const CurrentUser = createDecorator(
+  [UserRepository, JwtPayload],
+  async (_context, users, jwt) =>
+    users.findOrFail(Number(jwt.sub)),
+)
+```
+
+```ts
+@Get('/me')
+me(@CurrentUser() user: User) {
+  return user
+}
+```
+
+## Compose decorators
+
+```ts
+export const Can = createDecorator(
+  [CurrentUser],
+  async (_context, user, permission: string) => {
+    if (!user.permissions.includes(permission)) {
+      throw new ForbiddenException()
+    }
+    return true
+  },
+)
+```
+
+Use it as a route guard:
+
+```ts
+@Put('/:id')
+@Can('users.update')
+update(id: number, request: UpdateUserRequest) {}
+```
+
+or at controller level:
+
+```ts
+@Can('admin.access')
+@BaseUrl('/admin')
+export class AdminController extends Controller {}
+```
+
+## Caching
+
+Decorator results are cached for the current request by decorator identity and arguments, including in-flight promises.
+
+Disable caching for side effects:
+
+```ts
+export const TrackUsage = createDecorator(
+  async (context, event: string) => analytics.track(event, context.req.path),
+  { cache: false },
+)
+```
+
+Decorator arguments must be statically analyzable literals, arrays or objects.
+
+---
+
+# Database
+
+Source: /honovel-framework/database.html
+
+Honovel uses Drizzle ORM as its standard database layer. A generated starter contains a database provider, an empty schema barrel, Drizzle configuration and a migrations directory. No application tables or initial SQL migration are generated. New projects always use Cloudflare D1, with or without Nuxt. Tables below are examples that you add yourself.
+
+## Default structure
+
+```text
+src/database/main/
+  MainDatabase.ts
+  drizzle.config.ts
+  schema/
+    index.ts       # initially exports no tables
+  migrations/
+```
+
+## Define tables
+
+```ts
+// src/database/main/schema/users.ts
+import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
+
+export const users = sqliteTable('users', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  name: text('name').notNull(),
+  email: text('email').notNull().unique(),
+})
+
+export type User = typeof users.$inferSelect
+export type NewUser = typeof users.$inferInsert
+```
+
+Export schema files through the barrel:
+
+```ts
+// src/database/main/schema/index.ts
+export * from './users'
+```
+
+## Database provider
+
+Cloudflare D1 example:
+
+```ts
+import type { Context } from 'hono'
+import { drizzle } from 'drizzle-orm/d1'
+import { defineDatabase } from 'honovel'
+import type { AppEnv } from '../../env'
+import * as schema from './schema'
+
+export class MainDatabase extends defineDatabase(
+  (context: Context<AppEnv>) => drizzle(context.env.DB, { schema }),
+) {}
+```
+
+## Inject the database
+
+```ts
+export class UserRepository {
+  constructor(private readonly database: MainDatabase) {}
+
+  all() {
+    return this.database.client.select().from(users)
+  }
+}
+```
+
+The provider is lazy and its client is reused within the current request scope.
+
+## Insert data
+
+```ts
+async create(input: NewUser) {
+  const [user] = await this.database.client
+    .insert(users)
+    .values(input)
+    .returning()
+
+  return user
+}
+```
+
+## Query data
+
+```ts
+async find(id: number) {
+  const [user] = await this.database.client
+    .select()
+    .from(users)
+    .where(eq(users.id, id))
+    .limit(1)
+
+  return user ?? null
+}
+```
+
+## Recommended layering
+
+```text
+Controller -> Action/Service -> Repository -> MainDatabase
+```
+
+This keeps HTTP concerns and persistence details separate.
+
+## Drizzle configuration
+
+```ts
+export default defineConfig({
+  dialect: 'postgresql',
+  schema: './src/database/main/schema/*.ts',
+  out: './src/database/main/migrations',
+  dbCredentials: {
+    url: process.env.DATABASE_URL!,
+  },
+})
+```
+
+## Generate migrations
+
+```bash
+npm run honovel -- db:generate add-users
+npm run honovel -- db:generate add-users --db=main
+```
+
+Review generated SQL before applying it. For the first migration, add your schema files and export their tables from `schema/index.ts` before running the command. Do not create migration snapshots or journal entries manually.
+
+The starter shortcut `npm run db:generate` selects `main`. After defining and migrating a table, `make:resource users/User --table=users --database=main` can generate CRUD classes around that existing table; it does not define the table for you.
+
+## Manual migration
+
+```bash
+npm run honovel -- make:migration backfill-users --db=main
+```
+
+## Run migrations
+
+Generated Nuxt and API-only projects both use Wrangler for D1:
+
+```bash
+npm run db:migrate                 # local D1 database
+npm run db:migrate:remote          # remote D1 database
+```
+
+Before remote migrations, create the database named in `wrangler.jsonc` and replace its placeholder `database_id`. Run `npm run compile` after changing bindings to refresh the generated configuration. Migrations do not run automatically when the app starts.
+
+The multi-database Honovel commands below apply to manually configured Drizzle Kit databases. For D1, use the corresponding Wrangler database names and local/remote options.
+
+## Multiple databases
+
+```text
+src/database/
+  main/
+    MainDatabase.ts
+    drizzle.config.ts
+    schema/
+    migrations/
+  analytics/
+    AnalyticsDatabase.ts
+    drizzle.config.ts
+    schema/
+    migrations/
+```
+
+Inject the provider you need:
+
+```ts
+export class AnalyticsRepository {
+  constructor(private readonly database: AnalyticsDatabase) {}
+}
+```
+
+Run selected databases:
+
+```bash
+npm run honovel -- db:migrate --db=main,analytics
+```
+
+or all configured databases:
+
+```bash
+npm run honovel -- db:migrate --all
+```
+
+## Transactions
+
+Request scope is not a transaction. Use Drizzle transactions explicitly:
+
+```ts
+await this.database.client.transaction(async (tx) => {
+  await tx.insert(users).values(user)
+  await tx.insert(auditLogs).values(log)
+})
+```
+
+## SQL dialects
+
+Honovel keeps the provider pattern stable but does not hide Drizzle dialect differences. Moving between SQLite, PostgreSQL and MySQL may require schema and query changes.
+
+---
+
+# Dependency Injection
+
+Source: /honovel-framework/dependency-injection.html
+
+Honovel provides constructor dependency injection without an `@Injectable()` decorator. Named-exported concrete classes are injectable by default. Classes that the Workers runtime creates itself, such as [Durable Objects](/honovel-framework/durable-objects.html), are not.
+
+## Injecting a service
+
+```ts
+export class UserService {
+  find(id: number) {
+    return { id, name: 'Taylor' }
+  }
+}
+```
+
+```ts
+@BaseUrl('/users')
+export class UserController extends Controller {
+  constructor(private readonly users: UserService) {
+    super()
+  }
+
+  @Get('/:id')
+  show(id: number) {
+    return this.users.find(id)
+  }
+}
+```
+
+## Request scope
+
+Services are scoped by default: one instance is shared within the current request or execution scope.
+
+```ts
+export class RequestMemo {
+  private readonly values = new Map<string, unknown>()
+
+  get(key: string) {
+    return this.values.get(key)
+  }
+
+  set(key: string, value: unknown) {
+    this.values.set(key, value)
+  }
+}
+```
+
+A later request receives a new instance.
+
+## Transient services
+
+```ts
+@Scope('transient')
+export class CsvParser {}
+```
+
+Use transient scope when each injection should receive a new instance.
+
+## Abstract contracts
+
+```ts
+export abstract class UserRepository {
+  abstract find(id: number): Promise<User | null>
+}
+```
+
+```ts
+export class DatabaseUserRepository extends UserRepository {
+  constructor(private readonly database: MainDatabase) {
+    super()
+  }
+
+  async find(id: number) {
+    // query database
+    return null
+  }
+}
+```
+
+With exactly one implementation, Honovel binds it automatically.
+
+## Multiple implementations
+
+```ts
+export class ApiUserRepository extends UserRepository {
+  async find(id: number) {
+    return null
+  }
+}
+
+@Scope({ provides: UserRepository })
+export class DatabaseUserRepository extends UserRepository {
+  async find(id: number) {
+    return null
+  }
+}
+```
+
+`UserRepository` now resolves to `DatabaseUserRepository`, while concrete implementations remain directly injectable. `Scope` options can combine provider selection and lifetime, for example `@Scope({ provides: UserRepository, lifecycle: 'transient' })`. Supported lifetimes are `scoped` (the default) and `transient`; database providers must stay scoped.
+
+## Hono Context
+
+```ts
+export class TenantService {
+  constructor(private readonly context: Context<AppEnv>) {}
+
+  currentTenantId() {
+    return this.context.req.header('X-Tenant-ID')
+  }
+}
+```
+
+Runtime bindings are available through `context.env`.
+
+## HonoRequest
+
+```ts
+export class AuditService {
+  constructor(private readonly request: HonoRequest) {}
+
+  userAgent() {
+    return this.request.header('User-Agent')
+  }
+}
+```
+
+## Compile-time checks
+
+Unresolved dependencies, ambiguous abstract bindings, duplicate defaults and circular dependency graphs fail before deployment.
+
+TypeScript interfaces cannot act as DI contracts because they do not exist at runtime. Use abstract classes instead.
+
+---
+
+# Runtime & Deployment
+
+Source: /honovel-framework/deployment.html
+
+New Honovel applications always use Cloudflare Workers. Project creation selects an optional Nuxt frontend or an API-only setup; both use the same backend and runtime services.
+
+## Full-stack starter
+
+Projects created with `--frontend=nuxt` include a Nuxt 4 application under `frontend/`. Nuxt provides the frontend development server and proxies `/api`, `/swagger` and `/openapi.json` to the local Honovel backend. Application code can therefore use relative requests such as:
+
+```ts
+fetch('/api/users')
+```
+
+No separate frontend API URL or CORS configuration is needed for the default setup.
+
+The default production frontend is statically generated with Nuxt (`nuxt generate`) and copied to `dist/frontend`. Cloudflare deploys that output as Workers Static Assets alongside the Worker, keeping frontend and API on the same origin.
+
+Honovel currently supports this static-generation model and client-side rendering, but does not deploy a Nuxt/Nitro runtime for request-time SSR or ISR. See [Frontend](/honovel-framework/frontend.html) for the rendering model and frontend structure.
+
+Use `--api-only` (or `--frontend=none`) to generate a project without frontend files, dependencies, scripts or static assets configuration.
+
+## Runtime defaults at a glance
+
+| Capability | Nuxt and API-only projects |
+| --- | --- |
+| HTTP runtime | Cloudflare Workers / `workerd` |
+| Database | D1 with an initially empty schema |
+| Cache and locks | Durable Object cache and Core `CacheLock` |
+| Queue | Cloudflare Queues |
+| Cron | Cloudflare Cron Triggers |
+| Configuration | Wrangler bindings and application runtime wrappers |
+| Frontend | Optional Nuxt SSG/CSR via Workers Static Assets |
+
+Infrastructure is selected through DI contracts. Applications can replace cache, queue and lock implementations without changing business services. The commands below use the public npm initializer; source is available on [GitHub](https://github.com/Honovel/honovel-framework).
+
+## Cloudflare Workers
+
+Create a Cloudflare project:
+
+```bash
+npm create honovel@latest my-app -- --frontend=nuxt
+```
+
+The generated application installs `honovel/cloudflare` and configures Cloudflare-native infrastructure.
+
+### Default database
+
+The starter contains a D1 `MainDatabase` provider and a D1 binding named `DB` in `wrangler.jsonc`.
+
+The schema is initially empty. After adding tables, generate and review migrations with `npm run db:generate` and apply them locally with `npm run db:migrate`.
+
+Before remote deployment, create the database using the generated `database_name` (for example `my-app-main`):
+
+```bash
+npx wrangler d1 create my-app-main
+```
+
+Replace the placeholder `database_id` in the existing source binding in `wrangler.jsonc`, keeping `binding` and `migrations_dir`. Then run `npm run compile` to refresh the generated config and `npm run db:migrate:remote` to apply your migrations remotely. For an existing D1 database, use its ID instead of creating another one.
+
+`npm run deploy` checks placeholder IDs before type generation, frontend generation or upload. Local `npm run build` remains usable with placeholder IDs because it only performs a dry run. The check does not verify whether a real ID exists in your account.
+
+### Default cache
+
+Cloudflare applications use a Durable Object-backed cache by default. The generated `wrangler.jsonc` contains a `HONOVEL_CACHE` binding pointing to `HonovelCacheDurableObject`.
+
+The generated application binds a concrete `DurableObjectCache` to Honovel's `Cache` contract:
+
+```ts
+@Scope({ provides: Cache })
+export class DurableObjectCache extends BaseDurableObjectCache {
+  constructor(context: Context<AppEnv>) {
+    super(context.env.HONOVEL_CACHE)
+  }
+}
+```
+
+Each cache group maps to one named Durable Object. This is why cache groups are significant on Cloudflare: they define the Durable Object that stores and coordinates those keys.
+
+### Default locks
+
+The starter does not create a separate lock Durable Object. `AppLock` extends Core's `CacheLock`, which automatically injects the selected `Cache` implementation.
+
+Therefore Cloudflare locks use the same Durable Object cache infrastructure by default.
+
+### Default queue
+
+The Cloudflare starter configures a `HONOVEL_QUEUE` binding and binds the Honovel `Queue` contract to the Cloudflare queue adapter. `QueuedListener` work therefore uses Cloudflare Queues instead of staying inside the request process.
+
+### Local development
+
+```bash
+npm run dev
+```
+
+This starts Wrangler and Nuxt together. Open `http://localhost:5173` for the application. Nuxt proxies `/api`, `/swagger` and `/openapi.json` to the local Wrangler backend. The launcher prefers port 8788 and automatically selects another free backend port when necessary. The Worker still runs in Cloudflare's local `workerd` runtime and rebuilds the Honovel output as application source changes.
+
+### Static assets
+
+`nuxt generate` prerenders the frontend and Honovel copies `frontend/.output/public` to `dist/frontend`. `wrangler.jsonc` attaches that directory as Workers Static Assets with SPA fallback routing:
+
+```json
+{
+  "assets": {
+    "directory": "./dist/frontend",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/swagger", "/openapi.json"]
+  }
+}
+```
+
+Normal frontend asset requests can be served directly by Cloudflare's asset layer. API and documentation routes are explicitly sent through the Worker first. Worker code and static assets are deployed together as one application.
+
+### Runtime bindings
+
+Configure D1, R2, KV, Queues and variables in `wrangler.jsonc`, then regenerate types:
+
+```bash
+npm run cf-typegen
+```
+
+Use typed bindings through Hono context:
+
+```ts
+export class FileService {
+  constructor(private readonly context: Context<AppEnv>) {}
+
+  async save(key: string, value: ArrayBuffer) {
+    await this.context.env.UPLOADS.put(key, value)
+  }
+}
+```
+
+### Build and deploy
+
+```bash
+npm run build
+npm run deploy
+```
+
+`build` typechecks and statically generates the Nuxt frontend, compiles Honovel for production and performs a Wrangler deployment dry run. The frontend output lives in `dist/frontend`; the dry-run Worker bundle is written separately under `dist/worker`. `deploy` generates the frontend and uploads the Worker together with its static assets. No Nuxt server bundle is deployed.
+
+Cron schedules discovered from `@Cron()` jobs are included in generated `.honovel.wrangler.jsonc`. Edit the source `wrangler.jsonc`, not that generated file or Wrangler's deploy redirect. The Core tooling compiles before Wrangler reads the effective configuration and avoids re-entering the compiler during `wrangler types` or an already compiled deployment.
+
+The shared launch/build scripts are provided by `honovel`; see [Starter tooling](/honovel-framework/cli.html#starter-tooling).
+
+## API-only projects
+
+```bash
+npm create honovel@latest my-api -- --api-only
+cd my-api
+npm run dev
+```
+
+Open `http://localhost:8788/api/health`. Only Wrangler runs. The project contains no `frontend/` directory, Nuxt dependencies, frontend scripts or `assets` configuration. Unknown frontend paths return normal API 404 responses instead of a SPA fallback.
+
+`npm run typecheck` checks only the backend. `npm run build` generates binding types, compiles in production mode and performs a Wrangler dry run into `dist/worker`. `npm run deploy` deploys only the Worker after the D1 placeholder check. The D1, cache, lock, queue and cron defaults are the same as in Nuxt projects.
+
+## Deployment runtime
+
+Honovel applications deploy to Cloudflare Workers. The `honovel` package includes the Cloudflare adapters under `honovel/cloudflare`; Node.js is required for local tooling only.
+
+## Replacing runtime implementations
+
+Runtime infrastructure is wired through Honovel DI contracts. Application-owned wrappers can select alternative implementations:
+
+```ts
+@Scope({ provides: Cache })
+export class AppCache extends MySharedCache {}
+
+@Scope({ provides: Queue })
+export class AppQueue extends MyPersistentQueue {}
+
+@Scope({ provides: Lock })
+export class AppLock extends CacheLock {}
+```
+
+You can replace any of those providers with an application-specific implementation.
+
+For example, replacing `AppCache` with a Redis-backed `Cache` implementation changes all normal cache injections. Because `AppLock` depends on the `Cache` contract, locks also begin using Redis automatically.
+
+A queue replacement works independently:
+
+```ts
+@Scope({ provides: Queue })
+export class AppQueue extends MyPersistentQueue {}
+```
+
+Controllers, listeners and services continue to inject Honovel's `Queue`, `Cache` and `Lock` contracts rather than infrastructure-specific classes.
+
+## Environment configuration
+
+Keep deployment-specific values outside application source and expose them through typed Cloudflare runtime bindings.
+
+## Debug mode
+
+Enable debug details locally and disable them in production:
+
+```text
+APP_DEBUG=true
+```
+
+## Database migrations
+
+Migrations are explicit and do not run automatically at startup:
+
+```bash
+npm run honovel -- db:migrate --db=main
+```
+
+For Cloudflare D1 use the starter's `npm run db:migrate` (local) or `npm run db:migrate:remote` (remote), which invoke Wrangler instead of Drizzle Kit. See [Database](/honovel-framework/database.html#run-migrations). Treat migration execution as a controlled deployment step.
+
+---
+
+# Durable Objects
+
+Source: /honovel-framework/durable-objects.html
+
+Honovel uses a Durable Object for its default [cache](/honovel-framework/cache.html). Your application can define its own next to it, for example to connect several WebSocket clients to one room.
+
+A Durable Object is a plain Cloudflare class. The Workers runtime creates it, not Honovel: classes that extend `DurableObject`, `WorkerEntrypoint` or `WorkflowEntrypoint` from `cloudflare:workers`, directly or through a base class, are not registered as DI services. You cannot inject them, and they cannot use constructor injection. Read bindings from `this.env`.
+
+## Define the class
+
+Create the class under `src/`, for example in `src/features/rooms/SignalingRoom.ts`. This room forwards every message to the other connected clients:
+
+```ts
+import { DurableObject } from 'cloudflare:workers'
+
+export class SignalingRoom extends DurableObject<CloudflareBindings> {
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get('Upgrade') !== 'websocket') {
+      return new Response('Expected a WebSocket upgrade.', { status: 426 })
+    }
+
+    const { 0: client, 1: server } = new WebSocketPair()
+    this.ctx.acceptWebSocket(server)
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  async webSocketMessage(sender: WebSocket, message: string | ArrayBuffer) {
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket !== sender) socket.send(message)
+    }
+  }
+
+  async webSocketClose(socket: WebSocket, code: number, reason: string) {
+    // These codes only report how a connection ended and cannot be sent back.
+    socket.close([1005, 1006, 1015].includes(code) ? 1000 : code, reason)
+  }
+}
+```
+
+## Export it from the entry
+
+Wrangler finds Durable Object classes among the exports of the Worker entry. Export yours from the root `index.ts`, next to the cache class:
+
+```ts
+import { createHonoApp } from 'honovel'
+import type { AppEnv } from './src/env'
+
+export { HonovelCacheDurableObject } from 'honovel/cloudflare'
+export { SignalingRoom } from './src/features/rooms/SignalingRoom'
+
+const app = createHonoApp<AppEnv>()
+export default app
+```
+
+## Add the binding and migration
+
+Add a binding and a new migration entry to `wrangler.jsonc`. Keep the existing cache binding and its migration:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [
+      { "name": "HONOVEL_CACHE", "class_name": "HonovelCacheDurableObject" },
+      { "name": "ROOMS", "class_name": "SignalingRoom" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["HonovelCacheDurableObject"] },
+    { "tag": "v2", "new_sqlite_classes": ["SignalingRoom"] }
+  ]
+}
+```
+
+Then regenerate the binding types, which adds `ROOMS` to `CloudflareBindings`:
+
+```bash
+npm run cf-typegen
+```
+
+## Forward a request from a controller
+
+Inject the Hono context to get typed bindings, pick an object by name and pass it the original request:
+
+```ts
+import { BaseUrl, Get } from 'honovel'
+import { Context } from 'hono'
+import { Controller } from '#src/runtime/Controller'
+import type { AppEnv } from '../../../env'
+
+@BaseUrl('/rooms')
+export class RoomController extends Controller {
+  constructor(private readonly honoContext: Context<AppEnv>) {
+    super()
+  }
+
+  @Get('/:code')
+  connect(code: string): Promise<Response> {
+    const { env, req } = this.honoContext
+    return env.ROOMS.getByName(code).fetch(req.raw)
+  }
+}
+```
+
+A returned `Response` passes through unchanged, including a `101 Switching Protocols` response with its WebSocket. With the default `/api` prefix and an API-only project, clients connect to `ws://localhost:8788/api/rooms/<code>`. All clients using the same code reach the same object. Controller middleware and authentication decorators run before the request is forwarded.
+
+## Response headers
+
+The headers of a response returned by a Durable Object are immutable. Middleware that writes headers after `next()` fails with `TypeError: Can't modify immutable headers.` and the request ends with a `500`.
+
+In your own middleware, return an upgrade response unchanged and copy any other response before changing it:
+
+```ts
+import { BaseMiddleware, type MiddlewareNext } from 'honovel'
+import type { Context } from 'hono'
+
+export class PoweredByMiddleware extends BaseMiddleware {
+  async handle(context: Context, next: MiddlewareNext) {
+    const response = await next()
+    if (response.status === 101) return response
+
+    const copy = new Response(response.body, response)
+    copy.headers.set('X-Powered-By', 'Honovel')
+    return copy
+  }
+}
+```
+
+Honovel's [`requestContext()`](/honovel-framework/logging.html) handles these responses itself: it adds its headers to a copy and passes an upgrade through unchanged.
+
+Hono's `secureHeaders()` writes to the original headers. If you use it, skip the forwarded paths in `index.ts`:
+
+```ts
+import { secureHeaders } from 'hono/secure-headers'
+
+const secure = secureHeaders()
+
+app.use('*', (context, next) =>
+  context.req.path.startsWith('/api/rooms/') ? next() : secure(context, next))
+```
+
+Skipped requests get none of its headers.
+
+## Nuxt development server
+
+The API proxy in the Nuxt starter forwards HTTP requests, but not WebSocket upgrades. To connect through `localhost:5173`, add a Nitro development proxy for the WebSocket path in `frontend/nuxt.config.ts` and keep the existing `vite.server.proxy` entries:
+
+```ts
+export default defineNuxtConfig({
+  nitro: {
+    devProxy: {
+      '/api/rooms': { target: `${backendDevUrl}/api/rooms`, ws: true },
+    },
+  },
+})
+```
+
+---
+
+# Events & Queues
+
+Source: /honovel-framework/events-queues.html
+
+Honovel uses one payload-and-listener model for immediate events and queued work. Application code dispatches payload objects; whether work executes immediately or through a queue depends on the discovered listener type.
+
+## Immediate event
+
+Create a payload:
+
+```ts
+export class BookingConfirmed {
+  constructor(public readonly bookingId: number) {}
+}
+```
+
+Handle it with `Listener<T>`:
+
+```ts
+export class BookingConfirmedListener extends Listener<BookingConfirmed> {
+  constructor(private readonly audit: AuditService) {
+    super()
+  }
+
+  async handle(event: BookingConfirmed) {
+    await this.audit.record('booking.confirmed', event.bookingId)
+  }
+}
+```
+
+## Dispatch an event
+
+```ts
+export class BookingService {
+  constructor(private readonly dispatcher: Dispatcher) {}
+
+  async confirm(bookingId: number) {
+    await this.dispatcher.dispatch(new BookingConfirmed(bookingId))
+  }
+}
+```
+
+A normal `Listener<T>` runs immediately in the current DI scope.
+
+## Queued listener
+
+Switch the handler to `QueuedListener<T>`:
+
+```ts
+export class BookingConfirmedListener extends QueuedListener<BookingConfirmed> {
+  constructor(private readonly mailer: Mailer) {
+    super()
+  }
+
+  async handle(event: BookingConfirmed) {
+    await this.mailer.sendBookingConfirmation(event.bookingId)
+  }
+}
+```
+
+The dispatching code stays the same. Honovel routes the payload through the configured `Queue` because its handler is queued.
+
+## Delayed work
+
+```ts
+await this.dispatcher.dispatch(
+  new SendBookingReminder(bookingId),
+  300,
+)
+```
+
+The delay is specified in seconds and only applies to queued listeners.
+
+## Jobs without data
+
+Payload classes do not need properties:
+
+```ts
+export class CleanupExpiredSessions {}
+```
+
+```ts
+await this.dispatcher.dispatch(new CleanupExpiredSessions())
+```
+
+## Payload serialization
+
+Queued payloads must be JSON-serializable. Prefer identifiers and simple values:
+
+```ts
+export class GenerateInvoice {
+  constructor(public readonly invoiceId: number) {}
+}
+```
+
+Avoid embedding live request objects, database clients or runtime-specific objects in payloads.
+
+## Fresh execution scope
+
+Queued listeners run in a fresh Honovel DI scope. Services and repositories are resolved again for the queue execution.
+
+The original HTTP request is not preserved. Runtime environment bindings are made available by the queue runtime instead.
+
+Inject `Logger` into a queued listener or its services to emit structured logs with automatic service names. Queue logs have no automatic HTTP request ID; include correlation fields in the payload when needed. See [Logging in queued listeners](/honovel-framework/logging.html#logging-in-queued-listeners) for examples using injection and `Logger.named()`.
+
+## One handler per payload
+
+Each payload type has exactly one discovered `Listener<T>` or `QueuedListener<T>`. Duplicate handlers are rejected during compilation.
+
+## Cloudflare default queue
+
+The Cloudflare starter binds the `Queue` contract to a Cloudflare Queue adapter using the generated `HONOVEL_QUEUE` binding.
+
+The generated `wrangler.jsonc` contains both producer and consumer configuration. Dispatching a payload handled by `QueuedListener<T>` therefore leaves the original request and is processed through Cloudflare Queues.
+
+This is a durable runtime service rather than an in-process timer.
+
+Listener code remains ordinary Honovel application code:
+
+```ts
+export class RebuildReportListener extends QueuedListener<RebuildReport> {
+  constructor(private readonly reports: ReportService) {
+    super()
+  }
+
+  async handle(event: RebuildReport) {
+    await this.reports.rebuild(event.reportId)
+  }
+}
+```
+
+## Infrastructure choice
+
+Nuxt and API-only projects both run on Cloudflare Workers and use Cloudflare-native queues, Durable Object cache and Cron Triggers. Cloudflare adapters are included in the `honovel/cloudflare` entry point of the `honovel` package.
+
+## Queue failures and delivery
+
+The generated Cloudflare queue handler acknowledges each successfully handled message and requests a retry when its listener throws. Listener operations should therefore tolerate repeated delivery, for example by using an application-level idempotency key. Retry limits and dead-letter routing belong to the queue transport configuration.
+
+Queued payloads are serialized through JSON and later hydrated onto the payload class prototype without calling its constructor. Dates become strings, and constructor validation or side effects are not replayed; load current domain data using IDs in the listener. Delay values must be finite and non-negative, and a positive delay on an immediate listener is rejected.
+
+For a custom transport consumer, the compiled `.honovel/app.js` exports `consumeQueueMessage(message, bindings, executionCtx?)`. It creates a fresh execution scope and invokes the registered queued listener. Call it from the runtime bootstrap that integrates your broker, and let the broker handle acknowledgment/retry. Keep business-code imports directed at source modules and `honovel`, not generated files.
+
+---
+
+# Exceptions & Debugging
+
+Source: /honovel-framework/exceptions.html
+
+Honovel converts framework and application exceptions into HTTP responses through one global exception handler.
+
+## Built-in HTTP exceptions
+
+```ts
+throw new BadRequestException('Invalid request')
+throw new UnauthorizedException()
+throw new ForbiddenException()
+throw new NotFoundException('User not found')
+throw new ConflictException('Email already exists')
+throw new TooManyRequestsException()
+```
+
+| Exception | Status |
+| --- | ---: |
+| `BadRequestException` | 400 |
+| `UnauthorizedException` | 401 |
+| `ForbiddenException` | 403 |
+| `NotFoundException` | 404 |
+| `ConflictException` | 409 |
+| `TooManyRequestsException` | 429 |
+
+## Throw from services
+
+```ts
+async findOrFail(id: number) {
+  const user = await this.find(id)
+
+  if (!user) {
+    throw new NotFoundException(`User ${id} was not found`)
+  }
+
+  return user
+}
+```
+
+The calling controller does not need its own error handling.
+
+## Custom HTTP exceptions
+
+```ts
+export class SubscriptionRequiredException extends HttpException {
+  constructor() {
+    super(402, 'An active subscription is required')
+  }
+}
+```
+
+## Response headers
+
+Pass additional headers as the fourth `HttpException` argument:
+
+```ts
+throw new HttpException(
+  402,
+  'An active subscription is required',
+  { message: 'Subscription required' },
+  { 'WWW-Authenticate': 'Bearer realm="billing"' },
+)
+```
+
+`TooManyRequestsException` sets `Retry-After` for you:
+
+```ts
+throw new TooManyRequestsException('Slow down', 30)
+```
+
+The response body is `{ "message": "Slow down", "retryAfterSeconds": 30 }` and the header is `Retry-After: 30`.
+
+Honovel also adds `Cache-Control: no-store`, the request ID header and the security headers installed by `requestContext()` to every exception response.
+
+## Custom JSON error shape
+
+Use `setErrorRenderer()` to replace the JSON error body while keeping Honovel's browser debug page for HTML requests:
+
+```ts
+import { setErrorRenderer } from 'honovel'
+
+setErrorRenderer(app, (_context, _error, details) => Response.json({
+  error: {
+    code: 'REQUEST_FAILED',
+    message: details.message,
+    requestId: details.requestId,
+  },
+  validation: details.validationErrors,
+}, { status: details.status }))
+```
+
+The renderer receives the normalized `ErrorDetails`. Its response still gets the standard cache, request ID, security and exception headers. If it throws, Honovel logs the failure and renders the default response instead. See [Logging & Request Context](/honovel-framework/logging.html) for the complete contract.
+
+## Custom error schemas
+
+Use a shared TypeScript contract when every API error should have a consistent body. For example, create `src/http/ApiError.ts`:
+
+```ts
+export interface ApiError {
+  error: {
+    code: string
+    message: string
+    requestId?: string
+  }
+  validation?: Record<string, string[]>
+}
+```
+
+Register the renderer in the root `index.ts`, alongside application setup. The minimal example below shows the relevant setup; keep the starter's existing Cloudflare Durable Object exports when adding it to a real project:
+
+```ts
+import { createHonoApp, requestContext, setErrorRenderer } from 'honovel'
+import type { ApiError } from '#src/http/ApiError'
+
+const app = createHonoApp()
+app.use('*', requestContext())
+
+setErrorRenderer<ApiError>(app, (_context, _error, details) => {
+  const body = {
+    error: {
+      code: `HTTP_${details.status}`,
+      message: details.message,
+      ...(details.requestId ? { requestId: details.requestId } : {}),
+    },
+    ...(details.validationErrors ? { validation: details.validationErrors } : {}),
+  } satisfies ApiError
+
+  return Response.json(body, { status: details.status })
+})
+
+export default app
+```
+
+This applies the JSON shape to framework HTTP exceptions, validation errors and unexpected server errors. `details.message` hides unexpected exception messages behind `Internal Server Error`; debug information is available separately in `details.debug`. The renderer decides whether to include it. Requests preferring HTML continue to use Honovel's browser error page.
+
+The explicit `<ApiError>` argument tells the compiler which schema to use for inferred OpenAPI error responses, including `401`, `422` and `500`. Keep this typed registration in root `index.ts`: the compiler does not discover it inside an imported setup function, and accepts only one typed registration there. A type alias or interface can be imported from another file or package.
+
+The generic argument is documentation metadata, not runtime validation of the emitted JSON. The `satisfies ApiError` check above verifies the constructed body in TypeScript; the renderer must still produce the promised shape on each error path. A callback typed only as `ErrorRenderer<ApiError>` does not replace the explicit type argument on the registration for compiler discovery.
+
+The third callback argument is `ErrorDetails`:
+
+| Field | Meaning |
+| --- | --- |
+| `status`, `message` | Normalized HTTP status and public message. |
+| `body` | Default response body; preserve or map application-specific exception fields explicitly if needed. |
+| `headers` | Headers from Honovel HTTP exceptions, such as `Retry-After`. |
+| `requestId` | Optional ID supplied by request-context middleware. |
+| `validationErrors` | Optional map of field paths to arrays of validation messages. |
+| `html` | Whether HTML was requested; custom renderers only run for non-HTML requests. |
+| `debug` | Optional unexpected-error message, exception name and stack when debug mode is enabled. |
+
+Renderers may return a `Response` asynchronously. Honovel reapplies exception headers and `Cache-Control: no-store`, plus request ID and security headers when configured. If the renderer fails, Honovel falls back to its default body; that fallback may differ from your custom schema. `clearErrorRenderer(app)` removes the runtime customization.
+
+## Per-exception JSON bodies
+
+For a domain-specific body without a global renderer, pass the body to `HttpException`:
+
+```ts
+export class SubscriptionRequiredException extends HttpException {
+  constructor() {
+    super(402, 'Subscription required', {
+      code: 'SUBSCRIPTION_REQUIRED',
+      message: 'Choose a plan to continue',
+    })
+  }
+}
+```
+
+The default JSON renderer uses this body. A global custom renderer receives it as `details.body` and controls the final JSON. To document a consistent custom contract in OpenAPI, use the typed renderer registration above; a custom body alone does not declare a global error schema.
+
+## Validation errors
+
+FormRequest and parameter validation failures return `422 Unprocessable Entity` automatically. The default JSON body is:
+
+```json
+{
+  "message": "The given data was invalid.",
+  "errors": {
+    "customer.email": ["Invalid email address"]
+  }
+}
+```
+
+Nested field paths use dots, including array indices such as `items.0.name`. Issues without a field path use `request`; malformed JSON is reported there as well. A custom renderer receives the same field map through `details.validationErrors`.
+
+## Browser errors
+
+Requests preferring HTML receive Honovel's browser error page. API requests receive JSON.
+
+## Debug mode
+
+```text
+APP_DEBUG=true
+```
+
+With debug enabled, development errors can include exception details and stack traces. Keep it disabled in production.
+
+## Debugging in your IDE
+
+### Cloudflare Workers
+
+The Cloudflare starter runs the local Worker through Wrangler/workerd. Normal `npm run dev` uses an ephemeral inspector port so multiple local projects do not fight over `9229`. For IDE debugging, start the dedicated debug command instead:
+
+```bash
+npm run dev:debug
+```
+
+Do not start Wrangler itself through a normal Node debugger. Wrangler launches the Worker in workerd, so your IDE must attach to the Worker inspector instead.
+
+#### VS Code
+
+The generated Cloudflare project already contains `.vscode/launch.json` with the `Honovel Cloudflare (attach)` configuration. After `npm run dev:debug` is running:
+
+1. Open **Run and Debug**.
+2. Select **Honovel Cloudflare (attach)**.
+3. Start debugging.
+4. Set breakpoints in your TypeScript source files and trigger a request.
+
+The generated configuration attaches to `127.0.0.1:9229` and enables source maps, so breakpoints resolve back to your application source.
+
+If you need to recreate the configuration manually, the important values are:
+
+```json
+{
+  "type": "node",
+  "request": "attach",
+  "address": "127.0.0.1",
+  "port": 9229,
+  "cwd": "/",
+  "resolveSourceMapLocations": null,
+  "sourceMaps": true
+}
+```
+
+#### WebStorm / IntelliJ IDEA
+
+Create a **Node.js/Chrome** attach configuration:
+
+1. Start the application with `npm run dev:debug`.
+2. Open **Run → Edit Configurations**.
+3. Add **Attach to Node.js/Chrome** (called **Node.js/Chrome** in some JetBrains versions).
+4. Set **Host** to `127.0.0.1` or `localhost`.
+5. Set **Port** to `9229`.
+6. Enable automatic reconnect if available.
+7. Start the debugger and trigger a request to hit your breakpoint.
+
+Cloudflare's Worker inspector speaks the Chrome DevTools protocol, so JetBrains can attach to it even though the Worker itself is running in workerd rather than Node.js.
+
+The `--debug` flag passed by `npm run dev:debug` selects inspector IP `127.0.0.1` and port `9229` in the Core launcher. The starter does not configure a fixed inspector port in `wrangler.jsonc`. Normal development disables the fixed port by passing inspector port `0`.
+
+## OpenAPI
+
+Statically reachable `HttpException` subclasses can be inferred into generated endpoint responses automatically.
+
+---
+
+# Frontend
+
+Source: /honovel-framework/frontend.html
+
+Select `--frontend=nuxt` during project creation to include a Nuxt 4 frontend under `frontend/`. Both Nuxt and API-only projects use Cloudflare Workers as their backend. Honovel remains responsible for the backend/API; Nuxt provides pages, layouts, client navigation, SEO metadata, assets and the frontend build.
+
+## Rendering modes
+
+The default production build uses **static site generation (SSG)**.
+
+| Mode | Supported | Behavior |
+| --- | --- | --- |
+| SSG / prerendering | Yes, default | Nuxt renders pages at build time with `nuxt generate` and Honovel deploys the generated static files. |
+| CSR | Yes | Nuxt hydrates the generated application in the browser. Projects that want a pure client-rendered SPA can set `ssr: false` in `frontend/nuxt.config.ts`. |
+| SSR | No | Honovel does not deploy a Nuxt/Nitro server runtime, so pages are not rendered per request. |
+| ISR | No | Incremental regeneration requires a server runtime and is not part of the current starter. |
+
+The important distinction is that Nuxt may use server rendering **during the build** to prerender HTML, but Honovel does not run Nuxt server rendering when a production request arrives.
+
+For most public pages this still provides the SEO benefit of rendered HTML while keeping production deployment fully static on the frontend.
+
+## Default build
+
+The shared frontend build runs Nuxt generation:
+
+```bash
+npm run build:frontend
+```
+
+Internally, the starter calls `honovel frontend:build` from `honovel`, which runs `nuxt generate frontend` in the application directory. Nuxt writes its generated site to `frontend/.output/public`; Honovel then copies that output to:
+
+```text
+dist/frontend/
+```
+
+Only files generated during the build can contain prerendered HTML. Nuxt's prerender crawler discovers linked routes automatically. Routes that cannot be discovered at build time, such as some dynamic parameter combinations, should be added to Nuxt prerender configuration or loaded client-side.
+
+There is no Nitro server in the production runtime.
+
+## Frontend structure
+
+```text
+frontend/
+  nuxt.config.ts
+  tsconfig.json
+  app/
+    app.vue
+    assets/
+      css/
+        main.css
+    pages/
+      index.vue
+      about.vue
+```
+
+Use normal Nuxt conventions as the application grows, for example `app/layouts/`, `app/components/`, `app/composables/` and additional files under `app/pages/`.
+
+The starter includes Tailwind CSS through its Vite plugin and bundles the Manrope font locally.
+
+## Pages and SEO
+
+Nuxt file-based routing is available normally. For example:
+
+```text
+frontend/app/pages/pricing.vue
+```
+
+becomes `/pricing` and is prerendered by the default SSG build when Nuxt discovers the route.
+
+Nuxt SEO APIs can be used directly:
+
+```ts
+useSeoMeta({
+  title: 'Pricing',
+  description: 'Simple pricing for our application.',
+})
+```
+
+Because the default build prerenders the page, the generated HTML contains its rendered content and metadata before it is served to the browser.
+
+## Client-side rendering
+
+After the initial static HTML is loaded, Nuxt hydrates the application and normal navigation happens client-side.
+
+If an application does not need prerendered HTML at all, it can switch to a pure CSR build:
+
+```ts
+export default defineNuxtConfig({
+  ssr: false,
+})
+```
+
+The same Honovel deployment model still applies: the resulting frontend is built as static files and served separately from `/api/*`.
+
+## Calling the Honovel API
+
+Frontend code should normally use relative URLs:
+
+```ts
+const users = await $fetch('/api/users')
+```
+
+or:
+
+```ts
+const response = await fetch('/api/users')
+```
+
+No separate API hostname or CORS configuration is required by the default starter.
+
+During development, Nuxt proxies `/api`, `/swagger` and `/openapi.json` to the local Honovel backend. In production, frontend and API routes are served from the same origin.
+
+## Local development
+
+Start the complete application with:
+
+```bash
+npm run dev
+```
+
+Open:
+
+```text
+http://localhost:5173
+```
+
+Nuxt is the public development entrypoint. Backend ports are implementation details and are proxied by Nuxt.
+
+The Cloudflare starter prefers port `8788` for the internal Wrangler server and automatically selects another free port when necessary.
+
+## Production delivery
+
+### Cloudflare
+
+Cloudflare publishes `dist/frontend` as Workers Static Assets. Static frontend requests can therefore be served directly by Cloudflare without invoking the Honovel Worker. `/api/*`, `/swagger` and `/openapi.json` are configured to run the Worker first.
+
+## API-only applications
+
+Create an API-only project directly:
+
+```bash
+npm create honovel@latest my-api -- --api-only
+```
+
+`--frontend=none` is equivalent. This omits `frontend/`, Nuxt/Vue/Tailwind dependencies, frontend npm scripts and Wrangler's static assets binding. `npm run dev` serves the API directly at `http://localhost:8788`; typechecking, building and deployment only process the Worker. Backend services, controllers, DI and validation are unchanged.
+
+## SSR
+
+Request-time Nuxt SSR is intentionally not supported by the current starter. Supporting it would require deploying a Nuxt/Nitro server runtime in addition to or alongside the Honovel runtime.
+
+The current architecture deliberately keeps the frontend deployment static: use SSG for pages that need generated HTML and SEO, and CSR for application screens that do not.
+
+---
+
+# Getting Started
+
+Source: /honovel-framework/getting-started.html
+
+Honovel creates Cloudflare Workers applications with either a Nuxt 4 frontend or an API-only setup. Both modes use the same controllers, validation, dependency injection and runtime services.
+
+## Requirements
+
+Use Node.js 22 or newer and npm 11.6 or newer for local tooling. The backend runs on Cloudflare Workers in both modes. The framework source is hosted at [Honovel/honovel-framework on GitHub](https://github.com/Honovel/honovel-framework); the quickstart uses the public initializer published to npmjs.
+
+## Package registry
+
+Honovel is published on the public npm registry as `honovel`, with Cloudflare adapters included under `honovel/cloudflare`. The `create-honovel` package provides the initializer. Installation requires no registry login.
+
+## Create a project
+
+```bash
+npm create honovel@latest my-app
+```
+
+Choose **Nuxt frontend** or **API-only** interactively, or select explicitly:
+
+```bash
+npm create honovel@latest my-web-app -- --frontend=nuxt
+npm create honovel@latest my-api -- --api-only
+```
+
+`--frontend=none` is equivalent to `--api-only`. Both `--frontend=value` and `--frontend value` work. Without an explicit option, non-interactive runs include Nuxt. Runtime selection through `--template=node|cloudflare` has been removed: new projects always target Cloudflare Workers.
+
+`npm create honovel` resolves the `create-honovel` initializer. The equivalent explicit form is:
+
+```bash
+npx create-honovel@latest my-api --api-only
+```
+
+Use `--no-install` to scaffold without installing dependencies:
+
+```bash
+npm create honovel@latest my-api -- --api-only --no-install
+```
+
+Existing directories are never overwritten. The initializer writes `.env.example` with `APP_DEBUG=false` and a local `.env` with `APP_DEBUG=true`; keep the local file out of version control.
+
+## Start the application
+
+```bash
+cd my-app
+npm run dev
+```
+
+| Setup | Development URL | Behavior |
+| --- | --- | --- |
+| Nuxt | `http://localhost:5173` | Nuxt and Wrangler start together; Nuxt proxies API and documentation requests. |
+| API-only | `http://localhost:8788` | Only Wrangler starts; there is no frontend folder, dependency, script or static assets binding. |
+
+Try `GET /api/health`, `/swagger` and `/openapi.json` on your development origin. These routes work in both modes. The starter has an empty database schema and no initial SQL migration or Todo feature. Add/export tables, generate migrations and apply them before using your tables. See [Database](/honovel-framework/database.html).
+
+## Cloudflare runtime services
+
+Both project modes include:
+
+- D1 through `MainDatabase`;
+- Durable Object cache through the `Cache` contract;
+- `CacheLock` backed by that cache;
+- Cloudflare Queues for queued listeners;
+- generated Cron Triggers for `@Cron()` jobs.
+
+The generated wrappers under `src/runtime/` select implementations through DI. Each cache group maps to a Durable Object, which is also the coordination boundary for cache-backed locks.
+
+Regenerate types after changing bindings:
+
+```bash
+npm run cf-typegen
+```
+
+Before deployment, create the D1 database named in `wrangler.jsonc`, replace its placeholder ID and apply any remote migrations. See [Runtime & Deployment](/honovel-framework/deployment.html).
+
+## Optional Nuxt frontend
+
+Nuxt projects include pages and styles under `frontend/`. Development requests for `/api`, `/swagger` and `/openapi.json` are proxied to Wrangler; the backend prefers port 8788 and picks a free port when needed. `npm run build` generates static frontend files into `dist/frontend` and the Worker bundle into `dist/worker`. Deployment attaches Workers Static Assets, keeping the frontend and API on the same origin.
+
+The default frontend mode is SSG; CSR is also supported. A Nuxt/Nitro server for request-time SSR is not deployed. API-only projects install none of this frontend tooling. See [Frontend](/honovel-framework/frontend.html).
+
+## Your first controller
+
+Create one with the CLI:
+
+```bash
+npm run honovel -- make:controller users/User
+```
+
+```ts
+import { BaseUrl, Get } from 'honovel'
+import { Controller } from '#src/runtime/Controller'
+
+@BaseUrl('/users')
+export class UserController extends Controller {
+  @Get('/')
+  index() {
+    return [
+      { id: 1, name: 'Taylor' },
+      { id: 2, name: 'Abigail' },
+    ]
+  }
+}
+```
+
+The generated application-level `Controller` already declares `@BaseUrl('/api')`, so this endpoint is available at `/api/users`. Change `src/runtime/Controller.ts` if your application should use another API prefix.
+
+## Add a validated endpoint
+
+```ts
+import { FormRequest } from 'honovel'
+import { z } from 'zod'
+
+export class CreateUserRequest extends FormRequest(z.object({
+  name: z.string().min(2),
+  email: z.string().email(),
+})) {}
+```
+
+```ts
+@Post('/')
+store(request: CreateUserRequest) {
+  const input = request.validated()
+
+  return {
+    id: 3,
+    ...input,
+  }
+}
+```
+
+Invalid requests receive a `422` response automatically.
+
+## Useful commands
+
+```bash
+npm run dev
+npm run typecheck
+npm run build
+npm run honovel -- list
+```
+
+`typecheck` checks backend TypeScript/Honovel diagnostics and, when selected, Nuxt types. `build` compiles the Worker and generates the static frontend only in Nuxt projects. Shared build and Cloudflare launch helpers come from `honovel`; generated projects do not contain copies in a `scripts/` directory. See [CLI](/honovel-framework/cli.html#starter-tooling) for the underlying commands.
+
+---
+
+# Honovel
+
+Source: /honovel-framework/
+
+---
+layout: home
+hero:
+  name: Honovel
+  text: Structured APIs for Cloudflare
+  image:
+    src: /honovel-icon.png
+    alt: Honovel
+  tagline: Build structured Hono applications with controllers, validation, dependency injection, Drizzle, queues, scheduling and OpenAPI.
+  actions:
+    - theme: brand
+      text: Get Started
+      link: /getting-started
+    - theme: alt
+      text: Project Structure
+      link: /project-structure
+features:
+  - title: Productive application structure
+    details: Controllers, FormRequests, repositories, actions, middleware and dependency injection give larger Hono applications a consistent shape.
+  - title: Compile-time safety
+    details: Routes, dependency bindings and framework diagnostics are validated before your application is deployed.
+  - title: Cloudflare ready
+    details: Create a Cloudflare Workers API with D1, Durable Object cache, queues and cron; optionally include a Nuxt frontend.
+---
+
+
+
+Honovel is a TypeScript application framework built on top of Hono. It adds structure and conventions for applications that need more than a minimal HTTP router while keeping Hono's portability.
+
+A Honovel application can use controllers and typed route parameters, FormRequest validation, dependency injection, middleware and authentication, custom decorators, Drizzle database providers and migrations, cache and atomic locks, events and queued work, cron jobs, custom JSON error contracts, generated OpenAPI/Swagger documentation and CLI generators. See [Exceptions & Debugging](/honovel-framework/exceptions.html#custom-error-schemas) to use one error schema in runtime responses and generated API documentation.
+
+## Creating an application
+
+Start a new application with:
+
+```bash
+npm create honovel@latest my-app
+```
+
+The installer creates a Cloudflare Workers backend and lets you choose a Nuxt frontend or API-only setup. It uses `create-honovel` from the public npm registry. The source repository is [Honovel/honovel-framework on GitHub](https://github.com/Honovel/honovel-framework); you do not need to clone it. See [Getting Started](/honovel-framework/getting-started.html) for setup and requirements.
+
+With Nuxt:
+
+```bash
+npm create honovel@latest my-app -- --frontend=nuxt
+```
+
+API-only:
+
+```bash
+npm create honovel@latest my-app -- --api-only
+```
+
+Continue with [Getting Started](/honovel-framework/getting-started.html).
+
+---
+
+# Locks
+
+Source: /honovel-framework/locks.html
+
+Honovel's `Lock` abstraction prevents concurrent execution of the same protected operation. The standard implementation is `CacheLock`, which builds distributed-lock semantics on top of the application's configured `Cache` implementation.
+
+That relationship is important: Honovel does not need a separate lock backend when the cache backend already supports the required atomic primitives.
+
+## How the default lock works
+
+Generated applications include this binding:
+
+```ts
+import { CacheLock, Lock, Scope } from 'honovel'
+
+@Scope({ provides: Lock })
+export class AppLock extends CacheLock {}
+```
+
+`CacheLock` injects the application's selected `Cache`. It acquires a lease with atomic `cache.add()` and releases it with ownership-safe `cache.compareAndDelete()`.
+
+As a result:
+
+- new Nuxt and API-only projects both use the Durable Object cache for locks by default;
+- replacing the application's `Cache` provider also changes the storage used by `CacheLock` automatically.
+
+You normally do not need to replace `AppLock` when changing cache backends.
+
+## Inject Lock
+
+```ts
+import { Lock } from 'honovel'
+
+export class InvoiceService {
+  constructor(private readonly lock: Lock) {}
+}
+```
+
+## Acquire and run
+
+```ts
+return this.lock.acquire(
+  `invoice:${invoiceId}`,
+  async () => this.generateInvoice(invoiceId),
+)
+```
+
+`acquire()` obtains the lock, runs the callback and releases the lock in a `finally` block. The lock is therefore released even when the callback throws.
+
+## Default lease duration
+
+If no TTL is supplied, `CacheLock` uses a **30 second lease**:
+
+```ts
+await lock.acquire('daily-import', async () => {
+  await importer.run()
+})
+```
+
+This is equivalent to a `30_000` millisecond lease.
+
+You can override it per acquisition:
+
+```ts
+await lock.acquire(
+  'large-import',
+  async () => importer.run(),
+  120_000,
+)
+```
+
+Choose a lease long enough for the protected operation. If the lease expires while the callback is still running, another worker may acquire the same lock. Locks with long-running work should therefore use an appropriate TTL or split the operation into shorter units.
+
+The TTL is a maximum lease duration, not a delay before release. A successful callback normally releases the lock immediately when it finishes.
+
+## Handle contention
+
+`acquire()` throws `LockException` if the lock is already held:
+
+```ts
+try {
+  await this.lock.acquire('daily-import', async () => {
+    await this.importer.run()
+  })
+} catch (error) {
+  if (error instanceof LockException) {
+    return { alreadyRunning: true }
+  }
+
+  throw error
+}
+```
+
+Use this form when lock contention is exceptional.
+
+## Try to acquire
+
+Use `tryAcquire()` when contention is an expected branch:
+
+```ts
+const acquired = await this.lock.tryAcquire(
+  `booking:${bookingId}`,
+  10_000,
+)
+
+if (!acquired) return null
+
+try {
+  return await this.bookings.confirm(bookingId)
+} finally {
+  await acquired.release()
+}
+```
+
+Without an explicit TTL, `tryAcquire()` also uses 30 seconds.
+
+`release()` is idempotent, so calling it more than once is safe.
+
+## Lock groups
+
+Locks can optionally use an explicit group:
+
+```ts
+await this.lock.acquire(
+  'invoices',
+  String(invoiceId),
+  async () => this.generateInvoice(invoiceId),
+)
+```
+
+The group is passed through to the cache implementation. This can matter for backends where a group maps to a physical coordination boundary.
+
+On the default Cloudflare cache, each group maps to one Durable Object. Grouping related locks can therefore deliberately colocate their coordination in the same Durable Object.
+
+Without an explicit group, `CacheLock` creates an internal group based on the lock key.
+
+## Cloudflare behavior
+
+The Cloudflare starter uses `DurableObjectCache`. The same `AppLock` therefore stores leases through Durable Objects.
+
+No additional `HONOVEL_LOCK` binding is required. Cache and lock coordination share the existing `HONOVEL_CACHE` infrastructure.
+
+## Replacing the lock implementation
+
+You can also replace the `Lock` contract itself when your infrastructure provides a dedicated lock service:
+
+```ts
+import { Lock, Scope } from 'honovel'
+
+@Scope({ provides: Lock })
+export class DatabaseLock extends Lock {
+  // implement acquire() and tryAcquire()
+}
+```
+
+This is only necessary when you do not want to use `CacheLock`. In most applications it is simpler to replace the cache backend and keep the standard lock implementation.
+
+## Typical use cases
+
+Locks are useful for preventing duplicate invoice generation, duplicate webhook processing, concurrent account synchronization, expensive cache rebuilds and duplicate scheduled work.
+
+A lock is not a database transaction. Locks coordinate concurrent execution; transactions guarantee atomic database changes.
+
+---
+
+# Logging & Request Context
+
+Source: /honovel-framework/logging.html
+
+Honovel emits structured JSON logs. Cloudflare Workers Logs indexes top-level fields, so events can be filtered by `level`, `service`, `event` and `requestId` without parsing nested payloads.
+
+## Request context
+
+Register the middleware once, before the compiled routes are attached:
+
+```ts
+import { createHonoApp, requestContext } from 'honovel'
+
+const app = createHonoApp()
+app.use('*', requestContext())
+
+export default app
+```
+
+Every response receives `X-Request-Id`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The request ID is also stored in the Hono context. A `101` WebSocket upgrade, such as one returned by a [Durable Object](/honovel-framework/durable-objects.html), passes through unchanged and without these headers.
+
+```ts
+app.use('*', requestContext({
+  requestIdHeader: 'X-Trace-Id',
+  generateRequestId: () => crypto.randomUUID(),
+  securityHeaders: {
+    'X-Frame-Options': 'DENY',
+  },
+}))
+```
+
+Incoming `X-Request-Id` headers are not trusted by default. Generate the ID inside the worker or validate/overwrite the incoming value before using it.
+
+Rate-limited and forbidden requests produce a warning automatically:
+
+```json
+{"level":"warn","kind":"log","service":"RequestContext","requestId":"…","event":"http.request","message":"http.request","status":429,"method":"POST","path":"/api/login","durationMs":3,"timestamp":"…"}
+```
+
+Set `log: false` to disable these warnings. Unhandled server errors are logged by the exception handler instead, so a `500` is not logged twice.
+
+## Logger
+
+Inject `Logger` into a controller, service, listener or cron job. The compiler automatically sets the receiving class name as the log's `service`:
+
+```ts
+import { Logger } from 'honovel'
+
+export class UserService {
+  constructor(private readonly logger: Logger) {}
+
+  async find(id: string) {
+    this.logger.info('Looking up user', 'user.lookup', { userId: id })
+    // …
+  }
+}
+```
+
+The logger is request-scoped because the compiler injects the current Hono context. Each receiving class gets its own named logger; naming one does not change another class's logger. A log line includes the request ID automatically:
+
+```json
+{"level":"info","kind":"log","service":"UserService","requestId":"…","event":"user.lookup","message":"Looking up user","userId":"42","timestamp":"…"}
+```
+
+The compiler preserves the class name even when the bundle is minified. Set `static readonly serviceName = 'Users'` on the receiving class to override it. Use `logger.forService('OtherName')` when an individual logger needs a different name.
+
+Injected loggers can be used in constructors. The controller's `this.context` is only available after construction, while handling a request, so `Logger.named(this.context, ...)` cannot be used in a controller constructor.
+
+Use `audit()` for security-relevant events. It emits `level: "info"` with `kind: "audit"` so audits can be filtered separately. Additional fields are merged as top-level JSON fields; keep values small and never log secrets or personal data.
+
+Available methods:
+
+```ts
+logger.debug('Cache entry missing', 'cache.miss', { key })
+logger.info('Campaign published', 'campaign.published', { campaignId })
+logger.warn('Rate limit approaching', 'rate_limit.near', { remaining: 2 })
+logger.error('Webhook processing failed', 'stripe.webhook_failed', { eventId })
+logger.audit('Login failed', 'auth.login_failed', { userId, ip })
+```
+
+### Event names and messages
+
+The first argument is always written to `message`. The optional second argument sets `event`; when omitted, `event` defaults to `"log"`. All methods (`debug`, `info`, `warn`, `error` and `audit`) support these four forms:
+
+```ts
+logger.info('My message', 'cleanup.complete', { custom: data })
+logger.info('My message', { custom: data }) // event: "log"
+logger.info('My message', 'cleanup.complete')
+logger.info('My message') // event: "log"
+```
+
+Use a stable event name when logs should be filtered or grouped by an operation. For example:
+
+```ts
+logger.info('Invoice generated successfully', 'invoice.generate.completed', {
+  invoiceId: 42,
+})
+```
+
+This produces `"message": "Invoice generated successfully"`, `"event": "invoice.generate.completed"` and `"invoiceId": 42`. Framework logs retain their explicit events such as `http.exception` and `http.request`.
+
+Create a logger outside DI with `Logger.named(context, 'ServiceName')`.
+
+Load-bearing fields such as `timestamp`, `level`, `kind`, `service`, `requestId`, `event` and `message` are written after the custom fields, so callers cannot overwrite them accidentally.
+
+## Logging in queued listeners
+
+Inject `Logger` into a `QueuedListener` just as you would into a controller. The compiler sets the listener's service name automatically, and services called by the listener receive their own named loggers:
+
+```ts
+import { Logger, QueuedListener } from 'honovel'
+import { GenerateInvoice } from './GenerateInvoice'
+
+export class GenerateInvoiceListener extends QueuedListener<GenerateInvoice> {
+  constructor(private readonly logger: Logger) {
+    super()
+  }
+
+  async handle(event: GenerateInvoice) {
+    this.logger.info('Generating invoice', 'invoice.generate.started', { invoiceId: event.invoiceId })
+    // Generate the invoice…
+    this.logger.info('Invoice generated', 'invoice.generate.completed', { invoiceId: event.invoiceId })
+  }
+}
+```
+
+Queued listeners execute in a fresh scope without the original HTTP request. Their logs include `service`, `message`, `event`, `level`, `kind` and `timestamp`, but no automatic HTTP `requestId`. Include an invoice ID or another correlation field in the payload and log fields when you need to connect dispatch and processing. See [Events & Queues](/honovel-framework/events-queues.html) for queue configuration and dispatching.
+
+`Logger.named()` also works with the context injected into a queued listener. For an explicit name, replace the constructor above with:
+
+```ts
+// Add this import at the top of the module:
+import { Context } from 'hono'
+
+// Inside GenerateInvoiceListener:
+private readonly logger: Logger
+
+constructor(context: Context) {
+  super()
+  this.logger = Logger.named(context, 'InvoiceWorker')
+}
+```
+
+The injected queue context supplies environment bindings; it is not an HTTP request context. Pass that injected context to `Logger.named()`, not the Cloudflare `ExecutionContext`. To rename an injected logger without injecting `Context`, use `logger.forService('InvoiceWorker')` instead.
+
+## Logging in cron jobs
+
+Cron jobs support the same logger injection and `Logger.named(context, 'Name')` pattern as queued listeners. For example:
+
+```ts
+import { Cron, CronJob, Logger } from 'honovel'
+
+@Cron({ minute: '*/5' })
+export class CleanupExpiredSessions extends CronJob {
+  constructor(private readonly logger: Logger) {
+    super()
+  }
+
+  async handle() {
+    this.logger.info('Starting scheduled session cleanup', 'sessions.cleanup.started')
+    // Delete expired sessions…
+    this.logger.info('Session cleanup completed', 'sessions.cleanup.completed')
+  }
+}
+```
+
+The service name is `CleanupExpiredSessions`. Each execution gets a fresh scope without an HTTP request, so no automatic HTTP `requestId` is included. Services called by the job can inject `Logger` as usual. See [Cron Jobs](/honovel-framework/cron.html) for scheduling and execution details.
+
+## Error renderer
+
+The default exception handler returns JSON for APIs and Honovel's browser debug page for HTML requests. Applications can install their own JSON shape:
+
+```ts
+import { setErrorRenderer } from 'honovel'
+
+setErrorRenderer(app, (_context, _error, details) => Response.json({
+  error: {
+    code: 'REQUEST_FAILED',
+    message: details.message,
+    requestId: details.requestId,
+  },
+  validation: details.validationErrors,
+}, { status: details.status }))
+```
+
+`details` includes `status`, `message`, `body`, `headers`, `html`, `requestId`, `validationErrors` and debug information. The renderer only runs for non-HTML requests. Honovel still applies `Cache-Control: no-store`, the request ID header, security headers and exception headers such as `Retry-After` to the returned response.
+
+If the renderer throws, Honovel logs the failure and falls back to the default renderer. For a complete typed error contract shared with generated OpenAPI, see [Custom error schemas](/honovel-framework/exceptions.html#custom-error-schemas). Register `setErrorRenderer<ApiError>(...)` in the root `index.ts` so the compiler can discover the schema.
+
+## Cloudflare client IP
+
+`CF-Connecting-IP` is set by Cloudflare and cannot be spoofed by the client. Use the `ClientIp` decorator from `honovel/cloudflare`:
+
+```ts
+import { ClientIp } from 'honovel/cloudflare'
+
+@Post('/login')
+login(@ClientIp() ip: string) {
+  return { ip }
+}
+```
+
+`X-Forwarded-For` is ignored by default. Only enable it when every request passes through a trusted proxy that overwrites the header:
+
+```ts
+@ClientIp({ trustForwardedFor: true }) ip: string
+```
+
+If neither header exists, the decorator returns `"unknown"`. Use `resolveClientIp(context, options)` when the value is needed outside a decorator.
+
+---
+
+# Middleware
+
+Source: /honovel-framework/middleware.html
+
+Middleware runs code around controller endpoints and participates in Honovel dependency injection.
+
+## Create middleware
+
+```bash
+npm run honovel -- make:middleware RequestLogging
+```
+
+```ts
+import { BaseMiddleware, type MiddlewareNext } from 'honovel'
+import type { Context } from 'hono'
+
+export class RequestLoggingMiddleware extends BaseMiddleware {
+  async handle(context: Context, next: MiddlewareNext) {
+    const startedAt = Date.now()
+    const response = await next()
+    console.log(context.req.method, context.req.path, `${Date.now() - startedAt}ms`)
+    return response
+  }
+}
+```
+
+## Controller middleware
+
+```ts
+@BaseUrl('/admin')
+@Middleware(AdminMiddleware)
+export class AdminController extends Controller {}
+```
+
+## Route middleware
+
+```ts
+@Get('/export')
+@Middleware(AuditMiddleware)
+exportData() {
+  return this.reports.export()
+}
+```
+
+## Base-controller middleware
+
+```ts
+@Middleware(RequestLoggingMiddleware)
+export abstract class ApiController extends Controller {}
+```
+
+```ts
+@BaseUrl('/users')
+@Middleware(AuthenticationMiddleware)
+export class UserController extends ApiController {
+  @Get('/:id')
+  @Middleware(AuditMiddleware)
+  show(id: number) {
+    return { id }
+  }
+}
+```
+
+Execution order is base controller, concrete controller, endpoint.
+
+## Multiple middleware classes
+
+```ts
+@Middleware(AuthenticationMiddleware, TenantMiddleware)
+```
+
+or:
+
+```ts
+@Middleware([AuthenticationMiddleware, TenantMiddleware])
+```
+
+## Inject dependencies
+
+```ts
+import { BaseMiddleware, ForbiddenException, type MiddlewareNext } from 'honovel'
+import type { Context } from 'hono'
+
+export class TenantMiddleware extends BaseMiddleware {
+  constructor(private readonly tenants: TenantRepository) {
+    super()
+  }
+
+  async handle(context: Context, next: MiddlewareNext) {
+    const tenantId = context.req.header('X-Tenant-ID')
+
+    if (!tenantId || !await this.tenants.exists(tenantId)) {
+      throw new ForbiddenException('Unknown tenant')
+    }
+
+    return next()
+  }
+}
+```
+
+## Response contract
+
+`MiddlewareNext` returns `Promise<Response>`. Return the downstream response from `handle()` or return your own `Response` to stop the chain early. Code after `await next()` runs in reverse order as middleware unwinds. Calling `next()` twice is rejected. Native Hono middleware can be registered on `app` in root `index.ts` before compiled routes are attached.
+
+---
+
+# OpenAPI & Swagger
+
+Source: /honovel-framework/openapi.html
+
+Honovel generates OpenAPI documentation from your application code. You do not need separate API-documentation decorators on every controller method.
+
+The compiler uses routes, parameters, FormRequests, return values, authentication decorators and reachable HTTP exceptions.
+
+## Swagger UI in development
+
+Swagger UI is enabled by default at:
+
+```text
+/swagger
+```
+
+The generated JSON document is available at:
+
+```text
+/openapi.json
+```
+
+## Request schemas
+
+```ts
+export class CreateUserRequest extends FormRequest(z.object({
+  name: z.string().min(2),
+  email: z.string().email(),
+})) {}
+```
+
+```ts
+@Post('/')
+store(request: CreateUserRequest) {
+  return this.users.create(request.validated())
+}
+```
+
+The request body is documented automatically.
+
+## Path parameters
+
+```ts
+@Get('/:id')
+show(id: number) {
+  return this.users.findOrFail(id)
+}
+```
+
+## Query parameters
+
+```ts
+@Get('/')
+index(
+  @Query('page') page?: number,
+  @Query('search') search?: string,
+) {
+  return this.users.search({ page, search })
+}
+```
+
+## Response status codes
+
+```ts
+@Post('/')
+store(request: CreateUserRequest) {
+  const user = this.users.create(request.validated())
+  return this.json(user, 201)
+}
+```
+
+## Exception responses
+
+If a statically reachable service can throw `NotFoundException`, Honovel can add `404` to the generated operation. Validation contributes `422`, and the global fallback contributes `500`.
+
+Applications with a custom JSON error renderer can declare the response body type on
+`setErrorRenderer`. Honovel uses this type for generated exception, validation and
+fallback error responses:
+
+```ts
+// root index.ts
+import { setErrorRenderer } from 'honovel'
+import type { ApiError } from '#src/http/ApiError'
+
+setErrorRenderer<ApiError>(app, renderApiError)
+```
+
+The type argument is compile-time metadata; the renderer still controls the runtime
+response body. Register it directly in root `index.ts`, with at most one typed
+registration. Imported setup functions are not scanned for this metadata. Honovel
+does not infer the global schema from arbitrary renderer JSON or validate its
+output at runtime. See [Custom error schemas](/honovel-framework/exceptions.html#custom-error-schemas) for
+a complete implementation with a shared contract and validation fields.
+
+## Authentication
+
+`@BasicAuth()`, `@BearerAuth()` and `@JwtAuth()` create matching OpenAPI security schemes and integrate with Swagger's authorization UI.
+
+## Production behavior
+
+Production compilation disables the served Swagger and OpenAPI routes by default while still emitting:
+
+```text
+.honovel/openapi.json
+```
+
+Enable served docs explicitly:
+
+```bash
+npm run compile -- --mode production --swagger-enabled
+```
+
+Customize the routes:
+
+```bash
+npm run compile -- \
+  --mode production \
+  --swagger-enabled \
+  --swagger-path /docs \
+  --openapi-path /schema.json
+```
+
+Disable them explicitly in development:
+
+```bash
+npm run compile -- --swagger-enabled=false
+```
+
+The generated OpenAPI file can be used for client generation, API tools, contract tests and coding agents.
+
+---
+
+# Project Structure
+
+Source: /honovel-framework/project-structure.html
+
+Honovel encourages a feature-first structure. Code belonging to one business capability stays together, while shared infrastructure remains outside the feature.
+
+The following shows an application after adding an example appointments feature and table. A fresh starter only includes the health endpoint, runtime providers and an empty database schema.
+
+```text
+index.ts
+src/
+  env.ts
+  runtime/
+    Controller.ts
+  features/
+    appointments/
+      controllers/
+        AppointmentController.ts
+      dto/
+        requests/
+          CreateAppointmentRequest.ts
+        responses/
+          AppointmentResponse.ts
+      actions/
+        CreateAppointment.ts
+      repositories/
+        AppointmentRepository.ts
+      services/
+        AvailabilityService.ts
+  database/
+    main/
+      MainDatabase.ts
+      drizzle.config.ts
+      schema/
+        index.ts
+        appointments.ts
+      migrations/
+  middleware/
+    RequestLoggingMiddleware.ts
+frontend/
+  nuxt.config.ts
+  tsconfig.json
+  app/
+    app.vue
+    assets/
+      css/
+        main.css
+    pages/
+      index.vue
+      about.vue
+```
+
+## Application runtime
+
+`src/runtime/Controller.ts` is the application-level controller base generated by the starter:
+
+```ts
+import { BaseController, BaseUrl } from 'honovel'
+
+@BaseUrl('/api')
+export abstract class Controller extends BaseController {}
+```
+
+Feature controllers extend this class instead of importing Core's compatibility `Controller` directly. Honovel composes `@BaseUrl()` values across the controller inheritance chain, so a feature prefix such as `/appointments` becomes `/api/appointments`. Keeping the API prefix in one application-owned class makes it easy to change or remove later.
+
+The `frontend/` directory is generated only when Nuxt is selected during project creation. Its default production mode is SSG/prerendering, with CSR available in the browser after hydration or as a pure SPA via `ssr: false`. Request-time SSR is not part of the current starter. For a project with no frontend files, dependencies or assets configuration, select `--api-only` during project creation. See [Frontend](/honovel-framework/frontend.html) for details.
+
+## Features
+
+A feature represents an application capability such as `appointments`, `billing`, `users`, `notifications` or `reports`.
+
+```bash
+npm run honovel -- make:feature appointments
+```
+
+## Controllers
+
+Controllers bind HTTP input, call application code and return responses:
+
+By default, generated controllers extend `#src/runtime/Controller`, which contributes the `/api` prefix:
+
+```ts
+import { Controller } from '#src/runtime/Controller'
+
+@BaseUrl('/appointments')
+export class AppointmentController extends Controller {
+  constructor(private readonly createAppointment: CreateAppointment) {
+    super()
+  }
+
+  @Post('/')
+  store(request: CreateAppointmentRequest) {
+    return this.createAppointment.handle(request.validated())
+  }
+}
+```
+
+## Actions
+
+Actions model focused application operations:
+
+```ts
+export class CreateAppointment {
+  constructor(private readonly appointments: AppointmentRepository) {}
+
+  handle(input: CreateAppointmentInput) {
+    return this.appointments.create(input)
+  }
+}
+```
+
+## Repositories
+
+Repositories keep persistence queries close to the feature:
+
+```ts
+export class AppointmentRepository {
+  constructor(private readonly database: MainDatabase) {}
+
+  all() {
+    return this.database.client.select().from(appointments)
+  }
+}
+```
+
+## Database ownership
+
+Database schemas and migrations are grouped by physical database under `src/database/<name>/`. Features sharing one database should share one migration history.
+
+## Generated output
+
+`.honovel/` contains generated compiler output. Application source should import framework APIs from `honovel` and `honovel/cloudflare` rather than from `.honovel`.
+
+## Framework tooling and source repository
+
+The installed `honovel` package contains the compiler, generators, editor plugin and shared frontend/Cloudflare helpers. Starter projects call these through the CLI rather than copying helper scripts. Application-specific runtime wrappers remain under `src/runtime/` so you can select your own providers.
+
+This application structure differs from the framework source repository: framework sources live in `core/`, adapters and the initializer in `packages/`, and framework checks in `test/`. The Todo application under `test/fixtures/application/` is a test fixture and is not copied into new projects.
+
+---
+
+# Requests & Validation
+
+Source: /honovel-framework/requests.html
+
+`FormRequest` combines request-body binding, validation and typed access to validated input.
+
+## Create a FormRequest
+
+```ts
+export class CreateUserRequest extends FormRequest(z.object({
+  name: z.string().min(2).max(100),
+  email: z.string().email(),
+  age: z.number().int().min(18).optional(),
+})) {}
+```
+
+Use it directly in a controller:
+
+```ts
+@Post('/')
+store(request: CreateUserRequest) {
+  return this.users.create(request.validated())
+}
+```
+
+## Access validated input
+
+```ts
+const input = request.validated()
+const email = request.email
+```
+
+## Access the underlying request
+
+```ts
+const requestId = request.req.header('X-Request-ID')
+```
+
+## Reserved field names
+
+`req` and `validated` are reserved by FormRequest.
+
+## Validation errors
+
+Invalid input automatically returns `422 Unprocessable Entity` and the controller action does not run.
+
+## Nested validation
+
+```ts
+export class CreateBookingRequest extends FormRequest(z.object({
+  customer: z.object({
+    name: z.string().min(2),
+    email: z.string().email(),
+  }),
+  serviceIds: z.array(z.number().int()).min(1),
+  startsAt: z.string().datetime(),
+})) {}
+```
+
+## Transform values
+
+```ts
+export class CreateReportRequest extends FormRequest(z.object({
+  year: z.coerce.number().int().min(2000),
+})) {}
+```
+
+## Query parameters
+
+Query values stay explicit on controller methods:
+
+```ts
+@Get('/')
+index(
+  @Query('page') page = 1,
+  @Query('search') search?: string,
+) {
+  return this.users.paginate({ page, search })
+}
+```
+
+## Direct field access
+
+Validated object fields are also available directly, for example `request.email`. These values come from the schema output, including coercions and transformations. `validated()` returns the stored validated data; keep that data immutable in application code.
+
+## Validation schema compatibility
+
+`FormRequest` accepts schemas with a synchronous `safeParse()` method or a Standard Schema-compatible `~standard.validate()` method. The latter may return a promise. Output types are inferred for validated fields. This runtime support does not imply that every validator-specific rule can be reproduced in generated OpenAPI; the compiler derives its request schema from the TypeScript input type when available, falling back to the output type.
+
+Invalid or missing JSON bodies, invalid primitive route/query input and schema failures share the `422` error path. See [Exceptions & Debugging](/honovel-framework/exceptions.html#validation-errors) for the default body and [custom error schemas](/honovel-framework/exceptions.html#custom-error-schemas) to customize it.
+
+## Validate the complete query
+
+Use `@Query()` on a FormRequest to validate the query object instead of the JSON body:
+
+```ts
+import { FormRequest, Get, Query } from 'honovel'
+import { z } from 'zod'
+
+export class SearchUsersRequest extends FormRequest(z.object({
+  page: z.int().min(1).default(1),
+  search: z.string().optional(),
+})) {}
+
+// Inside a controller:
+@Get('/')
+index(@Query() query: SearchUsersRequest) {
+  return this.users.search(query.validated())
+}
+```
+
+Query input arrives as strings, or arrays of strings for repeated keys. For schema inputs typed as `number` or `boolean`, Honovel strictly decodes those values before validation; `z.int()` and `z.boolean()` therefore work without `coerce` or `stringbool`. For a primitive parameter or a FormRequest with primitive output, a named `@Query('filter')` binds that exact query value. For an object FormRequest, the name is a field prefix as shown below. The compiler includes query FormRequests in generated OpenAPI parameters. A controller method can have at most one body FormRequest; explicitly decorated query FormRequests do not consume that body slot.
+
+## Optional query FormRequests
+
+Use `?` to make the entire query FormRequest optional:
+
+```ts
+export class MyDataRequest extends FormRequest(z.object({
+  name: z.string(),
+})) {}
+
+// Inside a controller:
+@Get('/')
+show(@Query() data?: MyDataRequest) {
+  return { name: data?.name, data: data?.validated() }
+}
+```
+
+With no query parameters, `data` is `undefined`. With `?name=Flo`, the query object is validated and `data.name` is `"Flo"`. Once any query parameters are supplied, the complete schema must pass validation; `?other=value` still fails if `name` is required. To make individual fields optional while always receiving a FormRequest, keep the controller parameter required and use `.optional()` on those schema fields instead.
+
+For an optional named object FormRequest, only fields under its prefix determine whether it is present. For example, `@Query('data') data?: MyDataRequest` is `undefined` unless query keys starting with `data.` are supplied. Once such keys are present, the complete object schema is validated.
+
+OpenAPI lists the fields of an unnamed query FormRequest as individual query parameters. For an optional FormRequest these parameters are marked optional; supplied query input must still satisfy the schema as a whole.
+
+## Named query objects
+
+For an object FormRequest, `@Query('custom')` uses the name as a prefix:
+
+```ts
+export class MyDataRequest extends FormRequest(z.object({
+  name: z.string().min(1),
+  age: z.int().min(0),
+})) {}
+
+// Inside a controller:
+@Get('/')
+show(@Query('custom') data: MyDataRequest) {
+  return data.validated()
+}
+```
+
+Call it with:
+
+```text
+?custom.name=Flo&custom.age=30
+```
+
+Honovel collects matching keys, removes `custom.`, strictly decodes the numeric input, and validates `{ name: 'Flo', age: 30 }`. OpenAPI lists `custom.name` and `custom.age` as separate query parameters so Swagger sends these same keys.
+
+Only the prefix is removed; dots inside the remaining field name are not expanded into nested objects. This binding supports flat object fields. Repeated values still arrive as arrays of strings, for example `?custom.tags=a&custom.tags=b`; array normalization and element decoding are not automatic in this first stage. It does not parse a JSON string from `?custom={...}`. Named FormRequests with arrays of objects or mixed object/primitive unions remain compiler errors.
+
+Different prefixes can be used in the same action:
+
+```ts
+show(
+  @Query('first') first: MyDataRequest,
+  @Query('second') second?: MyDataRequest,
+) {
+  return { first: first.validated(), second: second?.validated() }
+}
+```
+
+The two objects bind independently from `first.name`, `first.age`, `second.name` and `second.age`. With no `second.*` fields, the optional `second` parameter is `undefined`.
+
+## Strict query and route values
+
+Direct `number` and `boolean` parameters and query FormRequest fields follow the same decoding rules. FormRequest decoding is generated from the schema's **input** type, so a string-to-number schema transformation still receives a string. Normal schema validation runs afterward, including integer checks, bounds, refinements, defaults and transformations. JSON bodies are not decoded this way.
+
+| Expected input | Accepted transport values |
+| --- | --- |
+| `string` | One unchanged string; `"001"` stays `"001"` |
+| `number` | A finite number in JSON number syntax, including decimal fractions and exponents |
+| `boolean` | Exactly `true`, `false`, `1` or `0` |
+
+Empty numeric values, whitespace, hexadecimal/binary notation, leading `+`, leading zeros such as `01`, `NaN` and infinity are rejected with `422`. Boolean input is case-sensitive; `yes`, `no` and empty strings are rejected. Repeated keys for a supported scalar field also return `422` rather than selecting one value silently.
+
+A missing optional field stays missing and can use a schema default. An explicitly empty field is present: `?age=` fails numeric decoding even when `age` is optional. String fields may contain empty strings if their schema permits them.
+
+The first stage only automatically decodes scalar strings, numbers and booleans. Other schema inputs (arrays, dates, bigint, null, nested objects or ambiguous unions) produce compiler/editor warnings and retain their raw query representation. Receive strings and parse those explicitly. In particular, one occurrence of a query key remains a string; repeated occurrences become an array of strings. No automatic comma splitting, array wrapping or JSON parsing is performed.
+
+The compiler reads schema input metadata such as Zod's input type or Standard Schema's `~standard.types.input`; it does not inspect validator internals at runtime. Schemas with unknown or unavailable input types also produce a warning and receive raw input. This preserves explicit coercions and preprocessors. Warnings do not stop the build; existing errors for unsupported direct parameter bindings remain errors.
+
+---

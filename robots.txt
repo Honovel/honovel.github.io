@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://honovel.github.io/honovel-framework/sitemap.xml

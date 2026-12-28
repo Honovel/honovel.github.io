@@ -1,0 +1,33 @@
+# Honovel
+
+> Documentation for building applications with Honovel.
+
+## Documentation
+
+- [AI Agent Access](/honovel-framework/agents.html): [Markdown](/honovel-framework/raw/agents.md)
+- [Authentication](/honovel-framework/authentication.html): [Markdown](/honovel-framework/raw/authentication.md)
+- [Cache](/honovel-framework/cache.html): [Markdown](/honovel-framework/raw/cache.md)
+- [CLI](/honovel-framework/cli.html): [Markdown](/honovel-framework/raw/cli.md)
+- [Development & Compiler](/honovel-framework/compiler.html): [Markdown](/honovel-framework/raw/compiler.md)
+- [Controllers & Routing](/honovel-framework/controllers.html): [Markdown](/honovel-framework/raw/controllers.md)
+- [Cron Jobs](/honovel-framework/cron.html): [Markdown](/honovel-framework/raw/cron.md)
+- [Custom Decorators](/honovel-framework/custom-decorators.html): [Markdown](/honovel-framework/raw/custom-decorators.md)
+- [Database](/honovel-framework/database.html): [Markdown](/honovel-framework/raw/database.md)
+- [Dependency Injection](/honovel-framework/dependency-injection.html): [Markdown](/honovel-framework/raw/dependency-injection.md)
+- [Runtime & Deployment](/honovel-framework/deployment.html): [Markdown](/honovel-framework/raw/deployment.md)
+- [Durable Objects](/honovel-framework/durable-objects.html): [Markdown](/honovel-framework/raw/durable-objects.md)
+- [Events & Queues](/honovel-framework/events-queues.html): [Markdown](/honovel-framework/raw/events-queues.md)
+- [Exceptions & Debugging](/honovel-framework/exceptions.html): [Markdown](/honovel-framework/raw/exceptions.md)
+- [Frontend](/honovel-framework/frontend.html): [Markdown](/honovel-framework/raw/frontend.md)
+- [Getting Started](/honovel-framework/getting-started.html): [Markdown](/honovel-framework/raw/getting-started.md)
+- [Honovel](/honovel-framework/): [Markdown](/honovel-framework/raw/index.md)
+- [Locks](/honovel-framework/locks.html): [Markdown](/honovel-framework/raw/locks.md)
+- [Logging & Request Context](/honovel-framework/logging.html): [Markdown](/honovel-framework/raw/logging.md)
+- [Middleware](/honovel-framework/middleware.html): [Markdown](/honovel-framework/raw/middleware.md)
+- [OpenAPI & Swagger](/honovel-framework/openapi.html): [Markdown](/honovel-framework/raw/openapi.md)
+- [Project Structure](/honovel-framework/project-structure.html): [Markdown](/honovel-framework/raw/project-structure.md)
+- [Requests & Validation](/honovel-framework/requests.html): [Markdown](/honovel-framework/raw/requests.md)
+
+## Full documentation
+
+- [All documentation in one document](/honovel-framework/llms-full.txt)
